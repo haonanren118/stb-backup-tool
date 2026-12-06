@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -55,6 +56,27 @@ COMMON_ROLES = [
 COMMON_PARTS = sorted({n for _, names in COMMON_ROLES for n in names})
 
 _SLOT_SUFFIX = ("_a", "_b", "_slot0", "_slot1", "-a", "-b")
+
+# 各通道「多久没数据就判定卡死」的秒数，集中在这里便于自测时调小
+READ_STALL_SEC = 120       # 流式读取：超过这么久没有新数据就中断
+PROC_WAIT_SEC = 30         # 数据读完后，adb 进程还不退出就强杀
+
+# 备份取消信号：GUI 点「停止」时置位，备份循环在每个分区/每个传输块之间检查，
+# 不再傻等全部分区跑完（旧版只在界面设标志，底层完全感知不到，「停止」形同虚设）
+_CANCEL = threading.Event()
+
+
+def request_cancel():
+    _CANCEL.set()
+
+
+def clear_cancel():
+    _CANCEL.clear()
+
+
+def _check_cancel():
+    if _CANCEL.is_set():
+        raise Cancelled("已停止")
 
 
 def _base_part_name(name):
@@ -120,6 +142,10 @@ BY_NAME_DIRS = [
 # --------------------------------------------------------------------------
 class ApiError(Exception):
     """可控错误，直接转成 JSON 的 error 字段"""
+
+
+class Cancelled(ApiError):
+    """用户主动停止，不算备份失败"""
 
 
 def find_adb(explicit=None):
@@ -726,7 +752,7 @@ def _pull_direct(adb, dev, size, local_raw, name, quiet, base=0.0, span=0.7):
     proc = subprocess.Popen(adb.base() + ["pull", dev, local_raw],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             **hidden_kw())
-    state = {"pct": 0.0, "tail": b""}
+    state = {"pct": 0.0, "tail": b"", "by_size": True, "first_ts": None}
 
     def _watch():
         rest = b""
@@ -753,8 +779,37 @@ def _pull_direct(adb, dev, size, local_raw, name, quiet, base=0.0, span=0.7):
 
     th = threading.Thread(target=_watch, daemon=True)
     th.start()
+    # 看门狗：老机器（如海思 4.4）上 adb pull 块设备偶尔会挂着不动，
+    # 既不报错也不传数据，必须自己判定“长时间零增长”后掐掉换通道
+    stall_limit = 60
+    last_sig = None
+    last_move = time.time()
     while proc.poll() is None:
-        time.sleep(0.3)
+        time.sleep(0.5)
+        try:
+            cur = os.path.getsize(local_raw) if os.path.exists(local_raw) else 0
+        except OSError:
+            cur = 0
+        # 块设备的 pull 不输出百分比（实测只在结束时给一行汇总），
+        # 光等 adb 的百分比会让进度条一直停在 0，这里改用已落地字节数推进。
+        if size and cur and state["by_size"]:
+            if state["first_ts"] is None:
+                state["first_ts"] = time.time()
+            elif cur >= size * 0.98 and time.time() - state["first_ts"] < 1.5:
+                state["by_size"] = False   # 新 adb 会预分配到全长，文件大小不可信
+            else:
+                _emit_bytes(name, size * (base + span * cur / float(size)), size)
+        sig = (cur, state["pct"], state["tail"][-40:])
+        if sig != last_sig:
+            last_sig = sig
+            last_move = time.time()
+        elif time.time() - last_move > stall_limit:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise ApiError("直拉 %d 秒没有进度（%s 已读出 %s），已中断" % (
+                stall_limit, name, human(cur)))
     th.join(timeout=5)
     msg = state["tail"].decode("utf-8", "replace").strip()
     got = os.path.getsize(local_raw) if os.path.exists(local_raw) else 0
@@ -895,7 +950,11 @@ def _pull_partition(adb, dev, size, sink, hasher, head_box, name, local_tmp,
         for pos_i, (i, skip_blocks, cnt) in enumerate(slices):
             proc = pending.pop(i, None)
             if proc is not None:
-                proc.wait()
+                try:
+                    proc.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise ApiError("%s 设备端 dd 超时（600 秒）" % name)
             # 提前发起下一片：网络传当前片时，设备同时在写下一片
             if pos_i + 1 < len(slices):
                 nxt = slices[pos_i + 1]
@@ -911,8 +970,12 @@ def _pull_partition(adb, dev, size, sink, hasher, head_box, name, local_tmp,
                     os.remove(tmp_local)
                 except Exception:
                     pass
-            p = subprocess.run(adb.base() + ["pull", dev_name(i), tmp_local],
-                               capture_output=True, text=True, **hidden_kw())
+            try:
+                p = subprocess.run(adb.base() + ["pull", dev_name(i), tmp_local],
+                                   capture_output=True, text=True, timeout=600,
+                                   **hidden_kw())
+            except subprocess.TimeoutExpired:
+                raise ApiError("%s 分片拉取超时（600 秒）" % name)
             got = os.path.getsize(tmp_local) if os.path.exists(tmp_local) else 0
             if not got:
                 msg = (p.stderr or p.stdout or "").strip()
@@ -970,12 +1033,34 @@ def _stream_exec_out(adb, dev, size, sink, hasher, head_box, name, bs, quiet):
     done = 0
     last = 0
     started = time.time()
+    # 读线程 + 队列：设备端卡住时 read 会一直阻塞，必须能自己超时退出
+    q = queue.Queue(maxsize=64)
+
+    def _reader():
+        try:
+            while True:
+                b = proc.stdout.read(1 << 20)
+                if not b:
+                    break
+                q.put(b)
+        except Exception:
+            pass
+        finally:
+            try:
+                q.put(None)
+            except Exception:
+                pass
+
+    threading.Thread(target=_reader, daemon=True).start()
     try:
         while True:
             if size and done >= size:
                 break
-            buf = proc.stdout.read(4 << 20)
-            if not buf:
+            try:
+                buf = q.get(timeout=READ_STALL_SEC)
+            except queue.Empty:
+                raise ApiError("%s 超过 %d 秒没有数据，已中断" % (name, READ_STALL_SEC))
+            if buf is None:
                 break
             if size and done + len(buf) > size:
                 buf = buf[:size - done]
@@ -994,7 +1079,13 @@ def _stream_exec_out(adb, dev, size, sink, hasher, head_box, name, bs, quiet):
         _emit_bytes(name, done, size)
         if size and done >= size and proc.poll() is None:
             proc.kill()          # 够了就收工，避免 dd 继续往管道里灌
-        proc.wait()
+        # 连接被对端关闭（error: closed）时管道会 EOF，但 adb 进程可能挂着不退出，
+        # 无超时的 wait() 会让后台线程永久阻塞、界面永远停在「备份中」，必须限时
+        try:
+            proc.wait(timeout=PROC_WAIT_SEC)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise ApiError("%s 传输已结束但 adb 进程未退出（连接可能已断开），已强制收尾" % name)
         if proc.returncode not in (0, None):
             err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
             if "Permission denied" in err:
@@ -1107,19 +1198,44 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                 args = "dd if=%s bs=%s skip=%d 2>/dev/null" % (dev, bs, pos // (chunk_mb * 1024 * 1024))
                 proc = adb.exec_out(args)
                 got = 0
+                # 裸 read 在设备端卡住时会永久阻塞，界面永远停在「备份中」，必须带超时
+                _q = queue.Queue(maxsize=64)
+
+                def _rd(p=proc, qq=_q):
+                    try:
+                        while True:
+                            b = p.stdout.read(1 << 20)
+                            if not b:
+                                break
+                            qq.put(b)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            qq.put(None)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_rd, daemon=True).start()
                 while True:
-                    buf = proc.stdout.read(1 << 20)
-                    if not buf:
+                    try:
+                        buf = _q.get(timeout=READ_STALL_SEC)
+                    except queue.Empty:
+                        if proc.poll() is None:
+                            proc.kill()
+                        raise ApiError("%s 超过 %d 秒没有数据，已中断" % (name, READ_STALL_SEC))
+                    if buf is None:
                         break
                     sink.write(buf)
                     got += len(buf)
                     hasher.update(buf)
                     if not head:
                         head = buf[:64]
-                proc.wait()
+                proc.wait(timeout=PROC_WAIT_SEC)
                 if got == 0:
                     break
                 pos += got
+                _check_cancel()     # 传输块之间响应「停止」，大分区不必跑完
                 with open(prog_path, "w", encoding="utf-8") as f:
                     json.dump({"bytes": pos, "total": size}, f)
                 if size:
@@ -1281,6 +1397,7 @@ def cmd_backup(adb, args):
     resume = bool(args.get("resume", True))
 
     results, failed = [], []
+    cancelled = []
     t0 = time.time()
     # 每条链路默认一条流：100M 网口/单条 adb 通道本来就被单流跑满，再并发反而互相抢
     workers = int(args.get("workers") or 1)
@@ -1309,9 +1426,12 @@ def cmd_backup(adb, args):
 
     def _do(a, n):
         try:
+            _check_cancel()      # 分区之间响应「停止」：已完成的保留，后面的不再开始
             results.append(backup_one(a, n, out_dir, mode if mode != "parallel" else "stream",
                                       use_gzip, chunk_mb, resume, quiet,
                                       extra_adbs=adbs if len(adbs) > 1 else None))
+        except Cancelled:
+            cancelled.append(n)
         except Exception as e:
             failed.append({"partition": n, "error": str(e)})
 
@@ -1346,10 +1466,15 @@ def cmd_backup(adb, args):
     if args.get("verify"):
         from concurrent.futures import ThreadPoolExecutor
 
+        tool = _md5_tool(adb)      # 老盒子常见没有 md5sum，先探一下再决定怎么校验
+
         def _dev_md5(r):
+            if not tool:
+                return None
             try:
-                txt = adb.sh("md5sum %s" % r["device"], timeout=7200).strip()
-                return txt.split()[0] if txt else None
+                txt = adb.sh("%s %s" % (tool, r["device"]), timeout=7200).strip()
+                tok = txt.split()[0].lower() if txt else ""
+                return tok if re.match(r"^[0-9a-f]{32}$", tok) else None
             except ApiError:
                 return None
 
@@ -1357,20 +1482,28 @@ def cmd_backup(adb, args):
             devs = list(pool.map(_dev_md5, results))
         for r, dev_md5 in zip(results, devs):
             r["device_md5"] = dev_md5
-            r["verified"] = (dev_md5 == r["md5_raw"]) if dev_md5 else None
+            if not tool:
+                r["verified"] = None
+                r["verify_note"] = "设备上没有 md5sum，已跳过比对"
+            else:
+                r["verified"] = (dev_md5 == r["md5_raw"]) if dev_md5 else None
+                if not dev_md5:
+                    r["verify_note"] = "设备返回的 MD5 读不出来，已跳过比对"
             if r["verified"] is False:
                 failed.append({"partition": r["partition"],
                                "error": "MD5 校验不一致：%s != %s" % (r["md5_raw"], dev_md5)})
 
     return {
-        "ok": len(failed) == 0,
+        "ok": len(failed) == 0 and not cancelled,
         "mode": mode,
         "out_dir": out_dir,
         "gzip": use_gzip,
         "total_elapsed": round(time.time() - t0, 2),
         "success": results,
         "failed": failed,
-        "message": "全部完成" if not failed else ("部分失败：" + ", ".join(f["partition"] for f in failed)),
+        "cancelled": cancelled,
+        "message": ("已停止（完成 %d 个）" % len(results)) if cancelled else
+                   ("全部完成" if not failed else ("部分失败：" + ", ".join(f["partition"] for f in failed))),
     }
 
 
@@ -1432,6 +1565,19 @@ def cmd_backup_emmc(adb, args):
 # --------------------------------------------------------------------------
 # 校验 & 记录
 # --------------------------------------------------------------------------
+def _md5_tool(adb):
+    """设备上能用的 MD5 命令（md5sum / busybox md5sum / toybox md5sum），没有就返回空"""
+    for cand in ("md5sum", "busybox md5sum", "toybox md5sum"):
+        try:
+            out = adb.sh("%s /dev/null" % cand, timeout=15).strip()
+        except ApiError:
+            continue
+        tok = out.split()[0].lower() if out else ""
+        if re.match(r"^[0-9a-f]{32}$", tok):
+            return cand
+    return ""
+
+
 def local_md5(path, bufsize=4 << 20):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -1452,9 +1598,15 @@ def cmd_md5(adb, args):
         out["local_md5"] = local_md5(args["file"])
     if args.get("partition"):
         dev, _ = _resolve_partition(adb, args["partition"])
-        txt = adb.sh("md5sum %s" % dev, timeout=3600).strip()
-        out["device_md5"] = txt.split()[0] if txt else None
+        tool = _md5_tool(adb)
         out["device_path"] = dev
+        if not tool:
+            out["device_md5"] = None
+            out["verify_note"] = "设备上没有 md5sum，无法回读校验"
+        else:
+            txt = adb.sh("%s %s" % (tool, dev), timeout=3600).strip()
+            tok = txt.split()[0].lower() if txt else ""
+            out["device_md5"] = tok if re.match(r"^[0-9a-f]{32}$", tok) else None
     if len(out) == 1:
         raise ApiError("需要 --file 或 --partition 至少一个")
     if out.get("local_md5") and out.get("device_md5"):

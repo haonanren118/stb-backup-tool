@@ -34,7 +34,7 @@ import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.0.2"
+APP_VERSION = "0.0.4"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色
@@ -997,7 +997,11 @@ class App(object):
                         self._draw_status()
         except queue.Empty:
             pass
-        self.root.after(120, self._pump)
+        except Exception:
+            # 单条事件处理失败不能拖垮整个事件泵：否则 after 链断开，界面永久冻结
+            pass
+        finally:
+            self.root.after(120, self._pump)
 
     def _draw_status(self):
         cv = getattr(self, "status_cv", None)
@@ -1174,6 +1178,8 @@ class App(object):
         def wrapper():
             try:
                 fn(*a, **kw)
+            except stb_api.Cancelled:
+                self.q.put(("done", "已停止"))
             except stb_api.ApiError as e:
                 if self.last_ok_ts > t_start:
                     return          # 期间已经有新的成功结果，这条过期报错直接丢掉
@@ -1619,6 +1625,7 @@ class App(object):
         os.makedirs(out, exist_ok=True)
         self._set_busy(True)
         self.stop_flag.clear()
+        stb_api.clear_cancel()        # 新一轮开始，清掉上一轮的停止信号
         self._begin_progress(names, with_bytes=(self.mode.get() != "direct"))
         mode = self.mode.get()
         save_cfg({"ip": self.ip.get(), "port": self.port.get(), "out": out,
@@ -1641,10 +1648,12 @@ class App(object):
                     "quiet": True},
                     serial=self.adb_serial or None)
             for item in res.get("success", []):
-                self.q.put(("log", "✔ %s → %s (%s, md5 %s)" % (
+                note = item.get("verify_note")
+                self.q.put(("log", "✔ %s → %s (%s, md5 %s)%s" % (
                     item["partition"], item["file"],
                     item.get("size_human") or item.get("bytes_raw"),
-                    (item.get("md5_raw") or item.get("md5_file") or "")[:12])))
+                    (item.get("md5_raw") or item.get("md5_file") or "")[:12],
+                    "" if not note else "｜" + note)))
             for item in res.get("failed", []):
                 self.q.put(("log", "✘ %s：%s" % (item["partition"], item["error"])))
             self.q.put(("failn", len(res.get("failed", []))))
@@ -1653,7 +1662,8 @@ class App(object):
 
     def on_stop(self):
         self.stop_flag.set()
-        self.q.put(("log", "已请求停止（当前分区写完后生效）"))
+        stb_api.request_cancel()      # 真正通知底层：分区/传输块之间会立刻停
+        self.q.put(("log", "已请求停止（当前传输块写完后生效）"))
         self.status.set("正在停止")
         self.lbl_ready.configure(text="停止中", fg=ORANGE)
 

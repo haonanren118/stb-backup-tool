@@ -61,7 +61,7 @@ class FakePopen(object):
         self.stderr = io.BytesIO(b"")
         self.returncode = 0
 
-    def wait(self):
+    def wait(self, timeout=None):
         return 0
 
     def poll(self):
@@ -181,8 +181,11 @@ def main():
         ok &= check("root 判定", info["root"] is True, info["shell_id"])
 
         print("[3] 三种备份模式（内容 + MD5 必须与设备端一致）")
-        expect = {n: hashlib.md5(fake._data_for(p["path"])).hexdigest()
-                  for n, p in names.items()}
+        # 只给实际被测的小分区算期望值：system/userdata 是 GB 级，
+        # 一次性全量生成会把内存打爆（这正是旧版自测卡死的真因）
+        test_names = ("boot", "logo", "dtb")
+        expect = {n: hashlib.md5(fake._data_for(names[n]["path"])).hexdigest()
+                  for n in test_names}
 
         r1 = stb_api.backup_one(fake, "boot", out_dir, "stream", True, quiet=True)
         ok &= check("stream: 原始数据 MD5 与设备一致", r1["md5_raw"] == expect["boot"], r1["md5_raw"])
@@ -192,7 +195,7 @@ def main():
         r2 = stb_api.backup_one(fake, "logo", out_dir, "stable", True, quiet=True)
         ok &= check("stable: 分块后 MD5 一致", r2["md5_raw"] == expect["logo"], r2["md5_raw"])
 
-        r3 = stb_api.cmd_backup(fake, {"partitions": "dtb,system", "out": out_dir,
+        r3 = stb_api.cmd_backup(fake, {"partitions": "dtb,boot", "out": out_dir,
                                        "mode": "parallel", "gzip": True, "quiet": True,
                                        "verify": True})
         ok &= check("parallel: 两个都成功", len(r3["success"]) == 2 and not r3["failed"],
