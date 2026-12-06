@@ -478,6 +478,181 @@ def _open_sink(path, use_gzip):
     return open(path, "wb")
 
 
+# exec-out 走 adb shell 的管道，单流只有 3~4MB/s；adb pull 用 SYNC 协议，同样的
+# WiFi 下能到 9~10MB/s。所以优先「设备端 dd 到临时目录 + adb pull 分片拉取」，
+# 分片是为了不把设备的 /data 写满（data 分区可能十几 GB）。
+_PULL_SLICE = 192 << 20
+_DEV_TMP = "/data/local/tmp"
+
+
+def _dev_free_bytes(adb, path="/data"):
+    """设备端剩余空间（字节），取不到返回 None"""
+    try:
+        out = adb.sh("df -k %s 2>/dev/null" % path, timeout=20)
+    except ApiError:
+        return None
+    for line in reversed(out.splitlines()):
+        cols = line.split()
+        if len(cols) >= 4 and cols[3].isdigit():
+            return int(cols[3]) * 1024
+    return None
+
+
+def _pull_partition(adb, dev, size, sink, hasher, head_box, name, local_tmp,
+                    quiet, state):
+    """设备端 dd 分片到临时目录，再 adb pull 回来写进 sink。
+    拉取第 N 片的同时后台 dd 第 N+1 片，把 eMMC 写入和网络传输重叠起来。
+    state["total"] 记录已写入字节数，调用方据此决定失败后能否退回 exec-out。"""
+    if not hasattr(adb, "base"):
+        raise ApiError("当前通道不支持 adb pull")
+    free = _dev_free_bytes(adb)
+    if free is not None and free < (32 << 20):
+        raise ApiError("设备临时空间不足（剩余 %s）" % human(free))
+    slice_b = _PULL_SLICE
+    if free:
+        slice_b = min(slice_b, max(16 << 20, int(free * 0.4)))
+    bs = 4 << 20
+    per_slice = max(1, slice_b // bs)
+    total = 0
+    t0 = time.time()
+    last = 0
+    slices = []          # [(序号, 起始块, 块数)]
+    if size:
+        n_slices = (size + per_slice * bs - 1) // (per_slice * bs)
+        for i in range(n_slices):
+            skip = i * per_slice
+            cnt = min(per_slice, (size - skip * bs + bs - 1) // bs)
+            slices.append((i, skip, cnt))
+    else:
+        slices = [(0, 0, per_slice)]
+
+    def dev_name(i):
+        return "%s/.stb_%s_%d.img" % (_DEV_TMP, name, i)
+
+    def start_dd(i, skip_blocks, cnt):
+        cmd = "dd if=%s of=%s bs=%d skip=%d count=%d 2>/dev/null" % (
+            dev, dev_name(i), bs, skip_blocks, cnt)
+        return adb.exec_out(cmd)
+
+    pending = {}
+    try:
+        if slices:
+            pending[slices[0][0]] = start_dd(*slices[0])
+        for pos_i, (i, skip_blocks, cnt) in enumerate(slices):
+            proc = pending.pop(i, None)
+            if proc is not None:
+                proc.wait()
+            # 提前发起下一片：网络传当前片时，设备同时在写下一片
+            if pos_i + 1 < len(slices):
+                nxt = slices[pos_i + 1]
+                pending[nxt[0]] = start_dd(*nxt)
+            if size and total >= size:
+                break
+            expect = cnt * bs
+            if size:
+                expect = min(expect, size - total)
+            tmp_local = "%s.%d" % (local_tmp, i)
+            if os.path.exists(tmp_local):
+                try:
+                    os.remove(tmp_local)
+                except Exception:
+                    pass
+            p = subprocess.run(adb.base() + ["pull", dev_name(i), tmp_local],
+                               capture_output=True, text=True, **hidden_kw())
+            got = os.path.getsize(tmp_local) if os.path.exists(tmp_local) else 0
+            if not got:
+                msg = (p.stderr or p.stdout or "").strip()
+                raise ApiError("%s 读取失败：%s" % (
+                    name, msg.splitlines()[-1] if msg else "设备端没有返回数据"))
+            with open(tmp_local, "rb") as f:
+                while True:
+                    buf = f.read(4 << 20)
+                    if not buf:
+                        break
+                    if size and total + len(buf) > size:
+                        buf = buf[:size - total]
+                    if not buf:
+                        break
+                    sink.write(buf)
+                    hasher.update(buf)
+                    total += len(buf)
+                    state["total"] = total
+                    if not head_box[0]:
+                        head_box[0] = buf[:64]
+                    now = time.time()
+                    if now - last > 0.3:
+                        last = now
+                        _emit_bytes(name, total, size)
+                        log_progress("%s %s / %s  %s/s" % (
+                            name, human(total), human(size) if size else "?",
+                            human(total / max(now - t0, 0.001)) + "B"), quiet)
+            try:
+                os.remove(tmp_local)
+            except Exception:
+                pass
+            adb.shell("rm -f %s" % dev_name(i), timeout=120)
+            _emit_bytes(name, total, size)
+            if got < expect:
+                break
+    finally:
+        for proc in pending.values():
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+        try:
+            adb.shell("rm -f %s/.stb_%s_*.img %s" % (_DEV_TMP, name, dev_name(0)), timeout=180)
+        except Exception:
+            pass
+    return total
+
+
+def _stream_exec_out(adb, dev, size, sink, hasher, head_box, name, bs, quiet):
+    """exec-out 边收边写（兼容通道，速度受 adb 管道限制）"""
+    # 2>/dev/null 必须加：toybox dd 会把 "N+0 records in/out" 统计写到 stderr，
+    # 一旦被合并进 stdout 就会追加到镜像尾部，导致 MD5 对不上
+    proc = adb.exec_out("dd if=%s bs=%s 2>/dev/null" % (dev, bs))
+    done = 0
+    last = 0
+    started = time.time()
+    try:
+        while True:
+            if size and done >= size:
+                break
+            buf = proc.stdout.read(4 << 20)
+            if not buf:
+                break
+            if size and done + len(buf) > size:
+                buf = buf[:size - done]
+            sink.write(buf)
+            done += len(buf)
+            hasher.update(buf)
+            if not head_box[0] and buf:
+                head_box[0] = buf[:64]
+            now = time.time()
+            if now - last > 0.3:
+                last = now
+                _emit_bytes(name, done, size)
+                log_progress("%s %s / %s  %s/s" % (
+                    name, human(done), human(size) if size else "?",
+                    human(done / max(now - started, 0.001)) + "B"), quiet)
+        _emit_bytes(name, done, size)
+        if size and done >= size and proc.poll() is None:
+            proc.kill()          # 够了就收工，避免 dd 继续往管道里灌
+        proc.wait()
+        if proc.returncode not in (0, None):
+            err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
+            if "Permission denied" in err:
+                raise ApiError("无法读取EMMC设备，请确保已获取root权限")
+            if err:
+                raise ApiError("%s 备份失败：%s" % (name, err))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    return done
+
+
 def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                chunk_mb=4, resume=True, quiet=False):
     """单分区备份。mode: stream(快速流式) / stable(分块+断点续传)"""
@@ -537,43 +712,38 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                 if got < chunk_mb * 1024 * 1024:
                     break
         else:
-            # 快速流式：exec-out 直接 dd，边收边写
-            # 2>/dev/null 必须加：toybox dd 会把 "N+0 records in/out" 统计写到 stderr，
-            # 一旦被合并进 stdout 就会追加到镜像尾部，导致 MD5 对不上
-            proc = adb.exec_out("dd if=%s bs=%s 2>/dev/null" % (dev, bs))
-            done = 0
-            last = 0
-            while True:
-                if size and done >= size:
-                    break
-                buf = proc.stdout.read(4 << 20)
-                if not buf:
-                    break
-                if size and done + len(buf) > size:
-                    buf = buf[:size - done]
-                sink.write(buf)
-                done += len(buf)
-                hasher.update(buf)
-                if not head and buf:
-                    head = buf[:64]
-                now = time.time()
-                if now - last > 0.3:
-                    last = now
-                    _emit_bytes(name, done, size)
-                    speed = done / max(now - started, 0.001)
-                    log_progress("%s %s / %s  %s/s" % (
-                        name, human(done), human(size) if size else "?",
-                        human(speed) + "B"), quiet)
-            _emit_bytes(name, done, size)
-            if size and done >= size and proc.poll() is None:
-                proc.kill()          # 够了就收工，避免 dd 继续往管道里灌
-            proc.wait()
-            if proc.returncode not in (0, None):
-                err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
-                if "Permission denied" in err:
-                    raise ApiError("无法读取EMMC设备，请确保已获取root权限")
-                if err:
-                    raise ApiError("%s 备份失败：%s" % (name, err))
+            # 快速流式：优先「设备端 dd + adb pull」快传通道，失败再退回 exec-out
+            head_box = [b""]
+            state = {"total": 0}
+            if not size:
+                # 分区大小未知时不能分片，直接用直连流式（读到 EOF 为止）
+                done = _stream_exec_out(adb, dev, size, sink, hasher, head_box,
+                                        name, bs, quiet)
+            else:
+                try:
+                    _pull_partition(adb, dev, size, sink, hasher, head_box, name,
+                                    tmp_path + ".slice", quiet, state)
+                    done = state["total"]
+                except ApiError as e:
+                    if state["total"]:
+                        raise
+                    log_progress("%s 快传通道不可用（%s），改用直连流式" % (name, e), quiet)
+                    try:
+                        sink.close()
+                    except Exception:
+                        pass
+                    for p in (tmp_path, tmp_path + ".slice"):
+                        try:
+                            if os.path.exists(p):
+                                os.remove(p)
+                        except Exception:
+                            pass
+                    sink = _open_sink(tmp_path, use_gzip)
+                    hasher = hashlib.md5()
+                    head_box[0] = b""
+                    done = _stream_exec_out(adb, dev, size, sink, hasher, head_box,
+                                            name, bs, quiet)
+            head = head_box[0]
     finally:
         try:
             sink.close()
@@ -653,13 +823,23 @@ def cmd_backup(adb, args):
 
     results, failed = [], []
     t0 = time.time()
+    workers = int(args.get("workers") or 4)
 
-    if mode == "parallel":
+    # exec-out / 单条 adb 管道有速度上限（约 4MB/s），多分区并发能接近线性提速，
+    # 所以流式模式默认也走线程池（每个备份线程各自起 adb 进程，互不影响）
+    if (mode in ("parallel", "stream")) and len(names) > 1 and workers > 1:
         from concurrent.futures import ThreadPoolExecutor
-        workers = min(int(args.get("workers") or 3), len(names))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        # 大分区先开工：否则最后只剩一个 GB 级分区单跑，尾巴很长
+        order = list(names)
+        try:
+            szmap = {p["name"]: (p.get("size") or 0)
+                     for p in collect_partitions(adb)["partitions"]}
+            order.sort(key=lambda n: szmap.get(n, 0), reverse=True)
+        except Exception:
+            pass
+        with ThreadPoolExecutor(max_workers=min(workers, len(names))) as pool:
             futs = {pool.submit(backup_one, adb, n, out_dir, "stream", use_gzip,
-                                chunk_mb, resume, quiet): n for n in names}
+                                chunk_mb, resume, quiet): n for n in order}
             for fut, n in futs.items():
                 try:
                     results.append(fut.result())
@@ -676,12 +856,18 @@ def cmd_backup(adb, args):
     results.sort(key=lambda r: r["partition"])
     # 备份后回读设备端 MD5 做校验（对应原工具的「校验MD5」）
     if args.get("verify"):
-        for r in results:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _dev_md5(r):
             try:
                 txt = adb.sh("md5sum %s" % r["device"], timeout=7200).strip()
-                dev_md5 = txt.split()[0] if txt else None
+                return txt.split()[0] if txt else None
             except ApiError:
-                dev_md5 = None
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(results)))) as pool:
+            devs = list(pool.map(_dev_md5, results))
+        for r, dev_md5 in zip(results, devs):
             r["device_md5"] = dev_md5
             r["verified"] = (dev_md5 == r["md5_raw"]) if dev_md5 else None
             if r["verified"] is False:

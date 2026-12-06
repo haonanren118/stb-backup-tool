@@ -100,7 +100,7 @@ class FakeAdb(object):
         if text == "cat /proc/cmdline":
             return {"code": 0, "stdout": FAKE_CMDLINE, "stderr": ""}
         if text.startswith("getprop"):
-            return {"code": 0, "stdout": "SAMPLE_BOX\nX96\n11\n30\namlogic\nfranklin\namlogic\n",
+            return {"code": 0, "stdout": "SAMPLE_BOX_Plus2_AI\nX96\n11\n30\namlogic\nfranklin\namlogic\n",
                     "stderr": ""}
         if text.startswith("cat /proc/msp/sys"):
             return {"code": 0, "stdout": "chip: S905X3\n", "stderr": ""}
@@ -171,7 +171,7 @@ def main():
 
         print("[2] 设备信息")
         info = stb_api.cmd_info(fake, {})
-        ok &= check("型号", info["model"] == "SAMPLE_BOX", info["model"])
+        ok &= check("型号", info["model"] == "SAMPLE_BOX_Plus2_AI", info["model"])
         ok &= check("芯片", info["chip"] == "Amlogic", info["chip"])
         ok &= check("EMMC 容量", info["emmc_bytes"] == 7818182656, info["emmc_bytes"])
         ok &= check("root 判定", info["root"] is True, info["shell_id"])
