@@ -37,11 +37,8 @@ except Exception:  # 非 Windows / 独立运行兜底
 VERSION = "1.0.0"
 DEFAULT_PORT = 5555
 COMMON_PARTS = [
-    "boot", "recovery", "dtb", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor",
-    "system", "vendor", "product", "system_ext", "odm", "super",
-    "bootloader", "bootloader_a", "bootloader_b", "logo", "param", "misc",
-    "persist", "metadata", "cache", "userdata", "reserved", "tee", "trustos",
-    "env", "factory", "frp", "efuse", "key", "cri_data", "media", "data",
+    # 「常用」＝系统必需分区，刷机/救砖够用，不含 data（用户数据，体积最大）
+    "bootloader", "boot", "system", "vendor", "product",
 ]
 BY_NAME_DIRS = [
     "/dev/block/by-name",
@@ -583,8 +580,12 @@ def _dev_free_bytes(adb, path="/data"):
     return None
 
 
-def _pull_direct(adb, dev, size, local_raw, name, quiet):
-    """直接 adb pull 块设备：不写设备存储，能跑满链路（实测 100M 网口 10.3MB/s）"""
+def _pull_direct(adb, dev, size, local_raw, name, quiet, base=0.0, span=0.7):
+    """直接 adb pull 块设备：不写设备存储，能跑满链路（实测 100M 网口 10.3MB/s）
+
+    进度取自 adb 自己的百分比输出：adb 会先把本地文件按全长预分配，
+    看文件大小会瞬间变成 100%，进度条就再也不动了。
+    """
     if not hasattr(adb, "base"):
         raise ApiError("当前通道不支持 adb pull")
     if os.path.exists(local_raw):
@@ -595,26 +596,46 @@ def _pull_direct(adb, dev, size, local_raw, name, quiet):
     proc = subprocess.Popen(adb.base() + ["pull", dev, local_raw],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             **hidden_kw())
-    last = 0
+    state = {"pct": 0.0, "tail": b""}
+
+    def _watch():
+        rest = b""
+        try:
+            while True:
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                rest += chunk
+                parts = rest.replace(b"\r", b"\n").split(b"\n")
+                rest = parts[-1]
+                state["tail"] = rest
+                for line in parts[:-1]:
+                    m = (re.search(rb"\[\s*(\d+)\s*%\]", line)
+                         or re.search(rb"\(\s*(\d+)\s*%\)", line))
+                    if m:
+                        v = float(m.group(1))
+                        if v > state["pct"]:
+                            state["pct"] = v
+                            if size:
+                                _emit_bytes(name, size * (base + span * v / 100.0), size)
+        except Exception:
+            pass
+
+    th = threading.Thread(target=_watch, daemon=True)
+    th.start()
     while proc.poll() is None:
         time.sleep(0.3)
-        try:
-            got = os.path.getsize(local_raw)
-        except OSError:
-            got = 0
-        now = time.time()
-        if got and now - last > 0.3:
-            last = now
-            _emit_bytes(name, min(got, size) if size else got, size)
-    msg = (proc.stdout.read() or b"").decode("utf-8", "replace").strip()
+    th.join(timeout=5)
+    msg = state["tail"].decode("utf-8", "replace").strip()
     got = os.path.getsize(local_raw) if os.path.exists(local_raw) else 0
     if proc.returncode != 0 or not got:
         raise ApiError(msg.splitlines()[-1] if msg else "没有取到数据")
-    _emit_bytes(name, got, size)
+    if size:
+        _emit_bytes(name, size * (base + span), size)
     return got
 
 
-def _raw_to_sink(raw, sink, hasher, head_box, size, name, quiet):
+def _raw_to_sink(raw, sink, hasher, head_box, size, name, quiet, base=0.0, span=1.0):
     """把 pull 下来的原始镜像读入 sink（顺便算 MD5、取前 64 字节做防呆）"""
     total = 0
     t0 = time.time()
@@ -636,11 +657,13 @@ def _raw_to_sink(raw, sink, hasher, head_box, size, name, quiet):
             now = time.time()
             if now - last > 0.3:
                 last = now
-                _emit_bytes(name, total, size)
+                _emit_bytes(name,
+                            size * (base + span * total / float(size)) if size else total,
+                            size)
                 log_progress("%s 写入 %s / %s  %s/s" % (
                     name, human(total), human(size), human(total / max(now - t0, 0.001)) + "B"),
                     quiet)
-    _emit_bytes(name, total, size)
+    _emit_bytes(name, size * (base + span) if size else total, size)
     return total
 
 
@@ -1020,7 +1043,7 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                         got = _pull_direct(adb, dev, size, raw_path, name, quiet)
                         if got + 4096 < size:
                             raise ApiError("直拉只得到 %s，应为 %s" % (human(got), human(size)))
-                        done = _raw_to_sink(raw_path, sink, hasher, head_box, size, name, quiet)
+                        done = _raw_to_sink(raw_path, sink, hasher, head_box, size, name, quiet, 0.7, 0.3)
                     except ApiError as e:
                         log_progress("%s 直拉不可用（%s），改用分片通道" % (name, e), quiet)
                         _reset_sink()
