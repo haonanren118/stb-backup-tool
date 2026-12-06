@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.manifest
+
+# 图标生成的中间文件
+icon_raw.png
+icon_preview.png
+
+# 本地厂商工具（体积大且在各自许可下分发，不入库）
+bin/*.exe
+bin/*.dll
+bin/*.zip
+!bin/厂商工具放置说明.txt
+
+# 系统与编辑器
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log

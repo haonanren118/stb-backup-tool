@@ -1,0 +1,25 @@
+USB 直连：各厂商命令行工具放置说明
+================================================
+
+程序会自动识别插上来的盒子属于哪家芯片，再按厂商分派：
+
+1) 晶晨 Amlogic
+   工具：update.exe + 配套 DLL
+   状态：已内置在本目录，无需额外操作。
+   要求：盒子进 USB 烧录模式（WorldCup 设备），已装晶晨 USB 驱动。
+
+2) 瑞芯微 Rockchip
+   工具：rkdeveloptool.exe（放到本目录，或加入系统 PATH）
+   状态：适配已接好，工具到位即可读 GPT 分区表并整段备份。
+   要求：盒子进 Maskrom / Loader 模式，已装 Rockusb 驱动；
+         Maskrom 下若读不到 GPT，需要先 db 下载 loader。
+
+3) 全志 Allwinner
+   工具：xfel.exe（放到本目录，或加入系统 PATH）
+   状态：适配已接好，但 FEL 只提供内存 / SPI 操作，
+         没有读 eMMC 分区表的命令，只能用于 SPI 整片操作。
+   要求：盒子进 FEL 模式；备份 eMMC 分区请改用 ADB 模式。
+
+4) 海思 HiSilicon
+   工具：无命令行版本（官方只有 HiTool 图形界面）
+   状态：无法在后台直读，请进系统后使用 ADB 模式备份。

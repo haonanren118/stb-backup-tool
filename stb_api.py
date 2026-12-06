@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+全能机顶盒备份工具（v4.3.0）—— 智能体可调用版
+
+原工具是 Nuitka + PyQt6 打包的 Windows GUI，内部靠 adb 完成全部读写；
+本文件把它的功能重做成「命令行 + JSON 输出」，任何智能体/脚本都能直接调用。
+
+设计约束：
+  * 只用标准库，不依赖 PyQt6；
+  * 所有命令统一返回 JSON：{"ok": true, ...} / {"ok": false, "error": "..."}；
+  * 长任务（备份）通过 stderr 吐进度，stdout 只在结束时输出一行 JSON；
+  * 不做任何原工具没有的动作。
+
+子命令与原工具功能对应关系见 README.md。
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    from winutil import hidden_kw
+except Exception:  # 非 Windows / 独立运行兜底
+    def hidden_kw():
+        return {}
+
+VERSION = "1.0.0"
+DEFAULT_PORT = 5555
+COMMON_PARTS = [
+    "boot", "recovery", "dtb", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor",
+    "system", "vendor", "product", "system_ext", "odm", "super",
+    "bootloader", "bootloader_a", "bootloader_b", "logo", "param", "misc",
+    "persist", "metadata", "cache", "userdata", "reserved", "tee", "trustos",
+    "env", "factory", "frp", "efuse", "key", "cri_data", "media", "data",
+]
+BY_NAME_DIRS = [
+    "/dev/block/by-name",
+    "/dev/block/platform/mstar_mci.0/by-name",
+    "/dev/block/rknand_by-name",
+]
+
+
+# --------------------------------------------------------------------------
+# 基础设施
+# --------------------------------------------------------------------------
+class ApiError(Exception):
+    """可控错误，直接转成 JSON 的 error 字段"""
+
+
+def find_adb(explicit=None):
+    """找 adb：显式传入 > 环境变量 > PATH > 常见安装位置"""
+    for cand in (explicit, os.environ.get("STB_ADB"),
+                 shutil.which("adb"),
+                 r"C:\ProgramData\chocolatey\bin\adb.exe",
+                 r"C:\Android\platform-tools\adb.exe"):
+        if cand and os.path.isfile(cand):
+            return cand
+    raise ApiError("找不到 adb，请用 --adb 指定路径，或把 platform-tools 加入 PATH")
+
+
+class Adb(object):
+    def __init__(self, adb_path=None, serial=None):
+        self.adb = find_adb(adb_path)
+        self.serial = serial
+
+    def base(self):
+        cmd = [self.adb]
+        if self.serial:
+            cmd += ["-s", self.serial]
+        return cmd
+
+    def run(self, args, timeout=60, text=True):
+        try:
+            p = subprocess.run(self.base() + args, capture_output=True,
+                               timeout=timeout, text=text,
+                               encoding="utf-8" if text else None,
+                               errors="replace" if text else None,
+                               **hidden_kw())
+        except subprocess.TimeoutExpired:
+            raise ApiError("adb 超时：%s" % " ".join(args))
+        out = p.stdout or ""
+        err = p.stderr or ""
+        return {"code": p.returncode, "stdout": out, "stderr": err}
+
+    def shell(self, cmdline, timeout=60):
+        return self.run(["shell", cmdline], timeout=timeout)
+
+    def sh(self, cmdline, timeout=60):
+        """执行 shell 并直接返回去空白后的 stdout，失败抛错"""
+        r = self.shell(cmdline, timeout=timeout)
+        if r["code"] != 0 and not r["stdout"].strip():
+            raise ApiError("命令失败：%s (%s)" % (cmdline, (r["stderr"] or "").strip()))
+        return r["stdout"]
+
+    def exec_out(self, cmdline, timeout=None):
+        """返回 subprocess.Popen，stdout 是二进制裸流（大文件备份用）"""
+        try:
+            return subprocess.Popen(self.base() + ["exec-out", cmdline],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    **hidden_kw())
+        except FileNotFoundError:
+            raise ApiError("adb 无法执行：%s" % self.adb)
+
+
+def log_progress(msg, quiet=False):
+    if not quiet:
+        sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+        sys.stderr.flush()
+
+
+def human(n):
+    try:
+        n = float(n)
+    except Exception:
+        return str(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f%s" % (n, unit)) if unit == "B" else ("%.2f%s" % (n, unit))
+        n /= 1024.0
+
+
+def ensure_dir(path):
+    if not path:
+        raise ApiError("缺少输出目录")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as e:
+        raise ApiError("无法创建目录 %s：%s" % (path, e))
+    return os.path.abspath(path)
+
+
+# --------------------------------------------------------------------------
+# 设备 & 连接
+# --------------------------------------------------------------------------
+def cmd_devices(adb, args):
+    """检测设备（对应：检测设备 / 检测USB调试设备）"""
+    r = adb.run(["devices", "-l"])
+    if r["code"] != 0:
+        raise ApiError((r["stderr"] or "").strip() or "adb devices 失败")
+    devices = []
+    for line in r["stdout"].splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        entry = {"serial": parts[0], "state": parts[1] if len(parts) > 1 else "unknown"}
+        for token in parts[2:]:
+            if ":" in token:
+                k, v = token.split(":", 1)
+                entry[k] = v
+        devices.append(entry)
+    return {"ok": True, "count": len(devices), "devices": devices}
+
+
+def cmd_connect(adb, args):
+    """网络连接（对应：网络连接 / 自动连接）"""
+    ip = args.get("ip") or ""
+    port = str(args.get("port") or DEFAULT_PORT)
+    if not ip:
+        raise ApiError("请输入IP地址")
+    if ":" in ip:
+        ip, port = ip.rsplit(":", 1)
+    target = "%s:%s" % (ip, port)
+    start = time.time()
+    r = adb.run(["connect", target], timeout=20)
+    text = (r["stdout"] + r["stderr"]).strip()
+    ok = ("connected to" in text) or ("already connected" in text)
+    if not ok:
+        low = text.lower()
+        if "refused" in low:
+            raise ApiError("连接被拒绝，请检查设备ADB是否开启")
+        if "timed out" in low or "unable" in low:
+            raise ApiError("连接超时，请检查IP地址和网络")
+        raise ApiError(text or "连接失败")
+    return {"ok": True, "target": target, "message": text,
+            "elapsed": round(time.time() - start, 2)}
+
+
+def cmd_disconnect(adb, args):
+    ip = args.get("ip")
+    cmd = ["disconnect"] + ([ip] if ip else [])
+    r = adb.run(cmd)
+    return {"ok": r["code"] == 0, "message": (r["stdout"] + r["stderr"]).strip()}
+
+
+def cmd_scan_lan(adb, args):
+    """局域网扫描 5555 端口（对应：扫描局域网设备）"""
+    subnet = args.get("subnet")
+    port = int(args.get("port") or DEFAULT_PORT)
+    timeout = float(args.get("timeout") or 0.35)
+    if not subnet:
+        ip = socket.gethostbyname(socket.gethostname())
+        if not ip or ip.startswith("127."):
+            raise ApiError("无法确定本机网段，请用 --subnet 指定，如 192.168.1.0/24")
+        subnet = ip.rsplit(".", 1)[0] + ".0/24"
+    prefix = subnet.split("/")[0].rsplit(".", 1)[0]
+    found, lock = [], threading.Lock()
+
+    def probe(host):
+        s = socket.socket()
+        s.settimeout(timeout)
+        try:
+            if s.connect_ex((".".join([prefix, str(host)]), port)) == 0:
+                with lock:
+                    found.append("%s.%d:%d" % (prefix, host, port))
+        finally:
+            s.close()
+
+    threads = [threading.Thread(target=probe, args=(i,)) for i in range(1, 255)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    found.sort(key=lambda x: int(x.split(".")[-1].split(":")[0]))
+    return {"ok": True, "subnet": subnet, "port": port,
+            "count": len(found), "candidates": found}
+
+
+def cmd_info(adb, args):
+    """设备信息 + 芯片 + EMMC 容量（对应：设备信息 / 检测芯片 / 获取EMMC大小）"""
+    props = ["ro.product.model", "ro.product.brand", "ro.build.version.release",
+             "ro.build.version.sdk", "ro.board.platform", "ro.product.board", "ro.hardware"]
+    raw = adb.sh("getprop ro.product.model; getprop ro.product.brand; "
+                 "getprop ro.build.version.release; getprop ro.build.version.sdk; "
+                 "getprop ro.board.platform; getprop ro.product.board; getprop ro.hardware")
+    values = [v.strip() for v in raw.splitlines()]
+    values += [""] * (len(props) - len(values))
+    info = dict(zip(props, values))
+
+    out = {
+        "ok": True,
+        "model": info["ro.product.model"],
+        "brand": info["ro.product.brand"],
+        "android": info["ro.build.version.release"],
+        "sdk": info["ro.build.version.sdk"],
+        "platform": info["ro.board.platform"] or info["ro.product.board"],
+        "hardware": info["ro.hardware"],
+    }
+
+    # SoC 型号（如 S905L3A）：Amlogic 走 /proc/cpuinfo + /proc/msp/sys
+    soc = ""
+    for probe in ("cat /proc/msp/sys", "cat /proc/device-tree/compatible",
+                  "cat /proc/cpuinfo"):
+        try:
+            txt = adb.sh(probe, timeout=15)
+        except ApiError:
+            continue
+        m = re.search(r"(S905[A-Z0-9]*|S912|S922[A-Z]*|A311D|RK3[0-9]{3}[A-Z]*|MSD3[0-9A-Z]+)",
+                      txt, re.I)
+        if m:
+            soc = m.group(1).upper()
+            break
+    out["soc"] = soc
+    # 芯片厂商（样品显示 Amlogic）：优先 ro.hardware，其次品牌
+    out["chip"] = (info["ro.hardware"] or info["ro.product.brand"] or soc).title()
+    if not out["platform"]:
+        out["platform"] = soc
+
+    # EMMC 容量（对应 blockdev --getsize64 /dev/block/mmcblk0）
+    emmc = None
+    try:
+        size = adb.sh("blockdev --getsize64 /dev/block/mmcblk0 2>/dev/null").strip()
+        if size.isdigit():
+            emmc = int(size)
+    except ApiError:
+        pass
+    if not emmc:
+        try:
+            parts = adb.sh("cat /proc/partitions")
+            for line in parts.splitlines():
+                cols = line.split()
+                if len(cols) == 4 and cols[3] == "mmcblk0":
+                    emmc = int(cols[2]) * 1024
+                    break
+        except ApiError:
+            pass
+    out["emmc_bytes"] = emmc
+    out["emmc_size"] = human(emmc) if emmc else None
+
+    # root 权限探测（分区备份必须）
+    try:
+        uid = adb.sh("id").strip()
+        out["shell_id"] = uid
+        out["root"] = "uid=0" in uid
+    except ApiError:
+        out["root"] = None
+    return out
+
+
+# --------------------------------------------------------------------------
+# 分区表
+# --------------------------------------------------------------------------
+def _parse_proc_partitions(text):
+    """解析 /proc/partitions：name -> bytes（#blocks 单位是 1KiB）"""
+    sizes = {}
+    for line in text.splitlines():
+        cols = line.split()
+        if len(cols) == 4 and cols[3].startswith("mmcblk0"):
+            try:
+                sizes[cols[3]] = int(cols[2]) * 1024
+            except ValueError:
+                pass
+    return sizes
+
+
+def _list_by_name(adb):
+    """读 by-name 目录（含 /dev/block/platform/*/by-name 通配）：name -> target"""
+    dirs = list(BY_NAME_DIRS) + ["/dev/block/platform/*/by-name"]
+    for d in dirs:
+        r = adb.shell("ls -l %s 2>/dev/null" % d)
+        if r["code"] != 0 or not r["stdout"].strip():
+            continue
+        items = []
+        for line in r["stdout"].splitlines():
+            line = line.strip()
+            if not line or line.lower().startswith("total"):
+                continue
+            m = re.match(r"^[a-z\-]{10}\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\S+\s+(\S+)\s*->\s*(\S+)$", line)
+            if m:
+                items.append((m.group(1), m.group(2)))
+            else:
+                cols = line.split()
+                if len(cols) >= 2:
+                    items.append((cols[-1], ""))
+        if items:
+            return d, items
+
+    # 兜底二：/dev/block 下的分区别名软链（target -> mmcblk0pN）
+    r = adb.shell("ls -l /dev/block 2>/dev/null")
+    if r["code"] == 0:
+        items = []
+        for line in r["stdout"].splitlines():
+            m = re.search(r"(\S+)\s*->\s*(\S*mmcblk\d+p\d+)$", line.strip())
+            if m:
+                items.append((m.group(1), m.group(2)))
+        if items:
+            return "/dev/block", items
+    return None, []
+
+
+def collect_partitions(adb):
+    """完整分区表：by-name 名字 + 链接目标 + 大小"""
+    bydir, items = _list_by_name(adb)
+    sizes = {}
+    try:
+        sizes = _parse_proc_partitions(adb.sh("cat /proc/partitions"))
+    except ApiError:
+        pass
+
+    parts = []
+    # 一次性批量取大小（避免每个分区一次 adb 往返）
+    bulk = {}
+    if items and bydir:
+        try:
+            r = adb.shell(
+                "cd %s 2>/dev/null && for f in %s; do echo \"$f $(blockdev --getsize64 $f 2>/dev/null)\"; done"
+                % (bydir, " ".join(n for n, _ in items)), timeout=60)
+            for line in r["stdout"].splitlines():
+                cols = line.split()
+                if len(cols) == 2 and cols[1].isdigit():
+                    bulk[cols[0]] = int(cols[1])
+        except ApiError:
+            bulk = {}
+
+    for name, target in items:
+        node = os.path.basename(target) if target else ""
+        size = bulk.get(name) or sizes.get(node)
+        if size is None and target:
+            try:
+                s = adb.sh("blockdev --getsize64 %s 2>/dev/null" % target, timeout=15).strip()
+                size = int(s) if s.isdigit() else None
+            except ApiError:
+                size = None
+            if size is None and node:
+                size = sizes.get(node)
+        parts.append({
+            "name": name,
+            "path": target or "",
+            "size": size,
+            "size_human": human(size) if size else None,
+            "common": name in COMMON_PARTS,
+        })
+
+    # 追加 eMMC 特殊区块（boot0 / boot1 / rpmb），与原工具 25 项一致
+    if parts:
+        have = set(p["name"] for p in parts)
+        extra = []
+        for node in ("mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"):
+            if node in have or node not in sizes:
+                continue
+            extra.append({"name": node, "path": "/dev/block/" + node,
+                          "size": sizes.get(node),
+                          "size_human": human(sizes.get(node)) if sizes.get(node) else None,
+                          "common": False, "raw": True})
+        parts.extend(extra)
+
+    if not parts:
+        # 兜底：没有 by-name 目录时，按 /proc/partitions 的 mmcblk0p* 列出来
+        for node, size in sorted(sizes.items()):
+            if node == "mmcblk0":
+                continue
+            parts.append({"name": node, "path": "/dev/block/" + node, "size": size,
+                          "size_human": human(size), "common": False})
+
+    bootargs = ""
+    try:
+        bootargs = adb.sh("cat /proc/cmdline").strip()
+    except ApiError:
+        pass
+
+    return {"ok": True, "by_name_dir": bydir, "count": len(parts),
+            "partitions": parts,
+            "total_size": sum(p["size"] or 0 for p in parts),
+            "bootargs": bootargs}
+
+
+def cmd_partitions(adb, args):
+    """分区列表（对应：分区列表 / 扫描分区 / 刷新）"""
+    res = collect_partitions(adb)
+    if args.get("common_only"):
+        res["partitions"] = [p for p in res["partitions"] if p["common"]]
+        res["count"] = len(res["partitions"])
+    return res
+
+
+# --------------------------------------------------------------------------
+# 备份
+# --------------------------------------------------------------------------
+def _resolve_partition(adb, name):
+    """名字或路径 -> (设备路径, 大小)"""
+    if name.startswith("/dev/"):
+        size = None
+        try:
+            s = adb.sh("blockdev --getsize64 %s 2>/dev/null" % name, timeout=15).strip()
+            size = int(s) if s.isdigit() else None
+        except ApiError:
+            size = None
+        return name, size
+    table = collect_partitions(adb)
+    for p in table["partitions"]:
+        if p["name"] == name:
+            path = p["path"] or "/dev/block/by-name/" + name
+            return path, p["size"]
+    raise ApiError("分区不存在：%s（先跑 partitions 看列表）" % name)
+
+
+def _open_sink(path, use_gzip):
+    if use_gzip:
+        return gzip.open(path, "wb", compresslevel=1)   # 对齐原工具的 gzip -1
+    return open(path, "wb")
+
+
+def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
+               chunk_mb=4, resume=True, quiet=False):
+    """单分区备份。mode: stream(快速流式) / stable(分块+断点续传)"""
+    dev, size = _resolve_partition(adb, name)
+    ext = ".img.gz" if use_gzip else ".img"
+    final_path = os.path.join(out_dir, name + ext)
+    tmp_path = final_path + ".part"
+    prog_path = final_path + ".progress.json"
+
+    started = time.time()
+    done = 0
+    if mode == "stable" and resume and os.path.exists(prog_path) and os.path.exists(tmp_path):
+        try:
+            with open(prog_path, "r", encoding="utf-8") as f:
+                done = int(json.load(f).get("bytes", 0))
+        except Exception:
+            done = 0
+        if size and done > size:
+            done = 0
+        if done:
+            log_progress("%s 断点续传，从 %s 继续" % (name, human(done)), quiet)
+
+    bs = "%dM" % int(chunk_mb)
+    sink = _open_sink(tmp_path, use_gzip and mode != "stable")
+    hasher = hashlib.md5()          # 原始数据（解压后）的 MD5，用于和设备端比对
+    proc = None
+    try:
+        if mode == "stable":
+            # 分块 dd，块与块之间落盘 + 记进度，中断可续
+            pos = done
+            while True:
+                if size and pos >= size:
+                    break
+                args = "dd if=%s bs=%s skip=%d 2>/dev/null" % (dev, bs, pos // (chunk_mb * 1024 * 1024))
+                proc = adb.exec_out(args)
+                got = 0
+                while True:
+                    buf = proc.stdout.read(1 << 20)
+                    if not buf:
+                        break
+                    sink.write(buf)
+                    got += len(buf)
+                    hasher.update(buf)
+                proc.wait()
+                if got == 0:
+                    break
+                pos += got
+                with open(prog_path, "w", encoding="utf-8") as f:
+                    json.dump({"bytes": pos, "total": size}, f)
+                if size:
+                    log_progress("%s %.1f%% (%s/%s)" % (name, pos * 100.0 / size,
+                                                        human(pos), human(size)), quiet)
+                if got < chunk_mb * 1024 * 1024:
+                    break
+        else:
+            # 快速流式：exec-out 直接 dd，边收边写
+            proc = adb.exec_out("dd if=%s bs=%s" % (dev, bs.split("M")[0] + "M"))
+            done = 0
+            last = 0
+            while True:
+                buf = proc.stdout.read(4 << 20)
+                if not buf:
+                    break
+                sink.write(buf)
+                done += len(buf)
+                hasher.update(buf)
+                now = time.time()
+                if now - last > 2:
+                    last = now
+                    speed = done / max(now - started, 0.001)
+                    log_progress("%s %s / %s  %s/s" % (
+                        name, human(done), human(size) if size else "?",
+                        human(speed) + "B"), quiet)
+            proc.wait()
+            if proc.returncode not in (0, None):
+                err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
+                if "Permission denied" in err:
+                    raise ApiError("无法读取EMMC设备，请确保已获取root权限")
+                if err:
+                    raise ApiError("%s 备份失败：%s" % (name, err))
+    finally:
+        try:
+            sink.close()
+        except Exception:
+            pass
+        if proc and proc.poll() is None:
+            proc.kill()
+
+    if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+        raise ApiError("%s 备份失败：备份文件未生成" % name)
+
+    # stable 模式最后统一 gzip
+    if mode == "stable" and use_gzip:
+        log_progress("%s 压缩中..." % name, quiet)
+        with open(tmp_path, "rb") as src, gzip.open(final_path, "wb", compresslevel=1) as dst:
+            shutil.copyfileobj(src, dst, 4 << 20)
+        os.remove(tmp_path)
+    else:
+        os.replace(tmp_path, final_path)
+
+    if os.path.exists(prog_path):
+        os.remove(prog_path)
+
+    fsize = os.path.getsize(final_path)
+    elapsed = time.time() - started
+    md5_file = local_md5(final_path)
+    return {
+        "ok": True,
+        "partition": name,
+        "device": dev,
+        "file": final_path,
+        "bytes_raw": done,
+        "bytes_file": fsize,
+        "md5_raw": hasher.hexdigest(),
+        "md5_file": md5_file,
+        "md5": md5_file,
+        "elapsed": round(elapsed, 2),
+        "speed": round(done / elapsed / 1048576.0, 2) if elapsed > 0 else None,
+        "size_human": human(done),
+    }
+
+
+def cmd_backup(adb, args):
+    """备份分区（对应：开始备份 / 快速流式 / 稳定断点续传 / 并行备份）"""
+    names = args.get("partitions") or []
+    if isinstance(names, str):
+        names = [n.strip() for n in names.split(",") if n.strip()]
+    if not names:
+        raise ApiError("请选择要备份的分区")
+    out_dir = ensure_dir(args.get("out") or ".")
+    mode = args.get("mode") or "stream"
+    if mode not in ("stream", "stable", "parallel"):
+        raise ApiError("mode 只能是 stream / stable / parallel")
+    use_gzip = bool(args.get("gzip", True))
+    chunk_mb = int(args.get("chunk_mb") or 4)
+    quiet = bool(args.get("quiet"))
+    resume = bool(args.get("resume", True))
+
+    results, failed = [], []
+    t0 = time.time()
+
+    if mode == "parallel":
+        from concurrent.futures import ThreadPoolExecutor
+        workers = min(int(args.get("workers") or 3), len(names))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(backup_one, adb, n, out_dir, "stream", use_gzip,
+                                chunk_mb, resume, quiet): n for n in names}
+            for fut, n in futs.items():
+                try:
+                    results.append(fut.result())
+                except Exception as e:
+                    failed.append({"partition": n, "error": str(e)})
+    else:
+        for n in names:
+            try:
+                results.append(backup_one(adb, n, out_dir, mode, use_gzip,
+                                          chunk_mb, resume, quiet))
+            except Exception as e:
+                failed.append({"partition": n, "error": str(e)})
+
+    results.sort(key=lambda r: r["partition"])
+    # 备份后回读设备端 MD5 做校验（对应原工具的「校验MD5」）
+    if args.get("verify"):
+        for r in results:
+            try:
+                txt = adb.sh("md5sum %s" % r["device"], timeout=7200).strip()
+                dev_md5 = txt.split()[0] if txt else None
+            except ApiError:
+                dev_md5 = None
+            r["device_md5"] = dev_md5
+            r["verified"] = (dev_md5 == r["md5_raw"]) if dev_md5 else None
+            if r["verified"] is False:
+                failed.append({"partition": r["partition"],
+                               "error": "MD5 校验不一致：%s != %s" % (r["md5_raw"], dev_md5)})
+
+    return {
+        "ok": len(failed) == 0,
+        "mode": mode,
+        "out_dir": out_dir,
+        "gzip": use_gzip,
+        "total_elapsed": round(time.time() - t0, 2),
+        "success": results,
+        "failed": failed,
+        "message": "全部完成" if not failed else ("部分失败：" + ", ".join(f["partition"] for f in failed)),
+    }
+
+
+def cmd_backup_emmc(adb, args):
+    """整盘备份（对应：整盘备份 / 使用临时文件方式备份EMMC）"""
+    out_dir = ensure_dir(args.get("out") or ".")
+    use_gzip = bool(args.get("gzip", True))
+    quiet = bool(args.get("quiet"))
+    dev = args.get("device") or "/dev/block/mmcblk0"
+    total = None
+    try:
+        s = adb.sh("blockdev --getsize64 %s 2>/dev/null" % dev, timeout=20).strip()
+        total = int(s) if s.isdigit() else None
+    except ApiError:
+        pass
+
+    ext = ".img.gz" if use_gzip else ".img"
+    final_path = os.path.join(out_dir, "emmc_full" + ext)
+    tmp_path = final_path + ".part"
+    started = time.time()
+    sink = _open_sink(tmp_path, use_gzip)
+    proc = None
+    done = 0
+    try:
+        proc = adb.exec_out("dd if=%s bs=4M" % dev)
+        last = 0
+        while True:
+            buf = proc.stdout.read(4 << 20)
+            if not buf:
+                break
+            sink.write(buf)
+            done += len(buf)
+            now = time.time()
+            if now - last > 3:
+                last = now
+                log_progress("整盘 %s / %s  %s/s" % (
+                    human(done), human(total) if total else "?",
+                    human(done / max(now - started, 0.001)) + "B"), quiet)
+        proc.wait()
+    finally:
+        try:
+            sink.close()
+        except Exception:
+            pass
+        if proc and proc.poll() is None:
+            proc.kill()
+
+    if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+        raise ApiError("整盘备份失败：文件未生成")
+    os.replace(tmp_path, final_path)
+    elapsed = time.time() - started
+    return {"ok": True, "file": final_path, "device": dev,
+            "bytes_raw": done, "bytes_file": os.path.getsize(final_path),
+            "md5": local_md5(final_path), "elapsed": round(elapsed, 2),
+            "speed": round(done / elapsed / 1048576.0, 2) if elapsed else None,
+            "size_human": human(done)}
+
+
+# --------------------------------------------------------------------------
+# 校验 & 记录
+# --------------------------------------------------------------------------
+def local_md5(path, bufsize=4 << 20):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(bufsize)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def cmd_md5(adb, args):
+    """MD5 校验（对应：计算本地文件MD5 / 校验MD5 / 本地MD5）"""
+    out = {"ok": True}
+    if args.get("file"):
+        if not os.path.isfile(args["file"]):
+            raise ApiError("文件不存在：%s" % args["file"])
+        out["local_md5"] = local_md5(args["file"])
+    if args.get("partition"):
+        dev, _ = _resolve_partition(adb, args["partition"])
+        txt = adb.sh("md5sum %s" % dev, timeout=3600).strip()
+        out["device_md5"] = txt.split()[0] if txt else None
+        out["device_path"] = dev
+    if len(out) == 1:
+        raise ApiError("需要 --file 或 --partition 至少一个")
+    if out.get("local_md5") and out.get("device_md5"):
+        out["match"] = out["local_md5"] == out["device_md5"]
+    return out
+
+
+def cmd_partition_xml(adb, args):
+    """生成 partition.xml（对应：生成分区表 / 已生成分区表）"""
+    out = args.get("out") or os.path.join(ensure_dir(args.get("dir") or "."), "partition.xml")
+    table = collect_partitions(adb)
+    if not table["partitions"]:
+        raise ApiError("未找到分区信息，跳过生成分区表")
+    backup_dir = args.get("backup_dir")
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             "<partitions>"]
+    for p in table["partitions"]:
+        f = ""
+        if backup_dir:
+            for ext in (".img.gz", ".img"):
+                cand = os.path.join(backup_dir, p["name"] + ext)
+                if os.path.exists(cand):
+                    f = os.path.basename(cand)
+                    break
+        lines.append('  <partition name="%s" path="%s" size="%s"%s/>' % (
+            p["name"], p["path"], p["size"] if p["size"] is not None else "",
+            (' file="%s"' % f) if f else ""))
+    lines.append("</partitions>")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return {"ok": True, "file": os.path.abspath(out), "partitions": len(table["partitions"]),
+            "bootargs": table["bootargs"]}
+
+
+def cmd_shell(adb, args):
+    """执行 adb shell（对应：ADB 命令行窗口）"""
+    cmdline = args.get("cmd")
+    if not cmdline:
+        raise ApiError("需要 --cmd，如 --cmd \"ls /dev/block/by-name\"")
+    r = adb.shell(cmdline, timeout=int(args.get("timeout") or 120))
+    return {"ok": r["code"] == 0, "code": r["code"],
+            "stdout": r["stdout"], "stderr": r["stderr"]}
+
+
+def cmd_root(adb, args):
+    """提权与解锁（对应：setenforce 0 / mount -o remount,rw /）"""
+    steps = []
+    for cmdline in ("adb root", "id", "setenforce 0", "mount -o remount,rw /"):
+        if cmdline == "adb root":
+            r = adb.run(["root"], timeout=20)
+            steps.append({"cmd": cmdline, "stdout": (r["stdout"] + r["stderr"]).strip()})
+        else:
+            r = adb.shell(cmdline, timeout=20)
+            steps.append({"cmd": cmdline, "stdout": (r["stdout"] + r["stderr"]).strip()})
+    uid = adb.sh("id").strip()
+    return {"ok": "uid=0" in uid, "steps": steps, "shell_id": uid}
+
+
+def cmd_usb_direct(adb, args):
+    """Amlogic USB 直连检测（原工具用 AmlUsbScanX3.dll / libusb 实现）"""
+    ps = ("Get-CimInstance Win32_PnPEntity | "
+          "Where-Object { $_.DeviceID -match 'VID_1B8E|VID_0x1B8E|AMLOGIC|AML' } | "
+          "Select-Object Name,DeviceID,Status | ConvertTo-Json -Compress")
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=40,
+                           **hidden_kw())
+        raw = (p.stdout or "").strip()
+    except Exception as e:
+        raise ApiError("查询 USB 设备失败：%s" % e)
+    devices = []
+    if raw:
+        try:
+            data = json.loads(raw)
+            devices = data if isinstance(data, list) else [data]
+        except Exception:
+            devices = []
+    return {
+        "ok": True,
+        "amlogic_usb_devices": devices,
+        "count": len(devices),
+        "supported": False,
+        "note": "只做了设备存在性检测；原工具的 USB 直连烧录/备份协议走 AmlUsbScanX3.dll（libusb），未重写。备份请走 ADB 模式。",
+    }
+
+
+# --------------------------------------------------------------------------
+# USB 直连（Amlogic 烧录模式），后端见 usb_direct.py
+# --------------------------------------------------------------------------
+def _aml(args):
+    import usb_direct
+    return usb_direct.AmlUsb(bin_dir=args.get("bin_dir") or os.environ.get("STB_AML_BIN"))
+
+
+def _usb(args):
+    """按厂商分派：amlogic / rockchip / allwinner；不指定就自动识别。"""
+    import usb_direct
+    vendor = args.get("vendor")
+    bin_dir = args.get("bin_dir") or os.environ.get("STB_AML_BIN")
+    if vendor:
+        return usb_direct.backend_for(vendor, bin_dir)
+    return usb_direct.auto_backend(bin_dir)
+
+
+def cmd_usb_scan(adb, args):
+    """USB 直连：扫描设备（自动识别芯片厂商）"""
+    u = _usb(args)
+    res = u.scan()
+    res.setdefault("vendor", getattr(u, "vendor", ""))
+    res.setdefault("vendor_name", getattr(u, "vendor_name", ""))
+    return res
+
+
+def cmd_usb_info(adb, args):
+    """USB 直连：芯片信息（仅晶晨通道提供）"""
+    u = _usb(args)
+    if not hasattr(u, "info"):
+        return {"ok": True, "vendor": u.vendor, "vendor_name": u.vendor_name,
+                "note": "%s 通道没有芯片信息命令，可用「扫描/分区列表」查看。" % u.vendor_name}
+    return u.info()
+
+
+def cmd_usb_partitions(adb, args):
+    """USB 直连：读分区表（晶晨读 dtb，瑞芯微读 GPT）"""
+    u = _usb(args)
+    res = u.partitions(args.get("dtb_dir"))
+    for p in res["partitions"]:
+        if p.get("size"):
+            p["size_human"] = human(p["size"])
+        if not p.get("path"):
+            p["path"] = "—"
+        p["common"] = p["name"] in COMMON_PARTS
+    if args.get("common_only"):
+        res["partitions"] = [p for p in res["partitions"] if p["common"]]
+    res["count"] = len(res["partitions"])
+    res.setdefault("vendor", getattr(u, "vendor", ""))
+    res.setdefault("vendor_name", getattr(u, "vendor_name", ""))
+    return res
+
+
+def cmd_usb_backup(adb, args):
+    """USB 直连：备份分区——晶晨的大小从 dtb 取，瑞芯微按 GPT 的 LBA 段读"""
+    names = args.get("partitions") or []
+    if isinstance(names, str):
+        names = [n.strip() for n in names.split(",") if n.strip()]
+    if not names:
+        raise ApiError("请选择要备份的分区")
+    out_dir = ensure_dir(args.get("out") or ".")
+    u = _usb(args)
+    sizes = {}
+    if getattr(u, "vendor", "") == "amlogic" and args.get("from_dtb", True):
+        try:
+            for p in u.partitions(args.get("dtb_dir"))["partitions"]:
+                if p.get("size"):
+                    sizes[p["name"]] = p["size"]
+        except Exception:
+            sizes = {}
+    results, failed = [], []
+    for n in names:
+        try:
+            size = sizes.get(n)
+            results.append(u.read_partition(n, out_dir, size=size,
+                                            size_hex=args.get("size"),
+                                            timeout=int(args.get("timeout") or 3600)))
+        except Exception as e:
+            failed.append({"partition": n, "error": str(e)})
+    return {"ok": not failed, "out_dir": out_dir, "success": results,
+            "failed": failed, "vendor": getattr(u, "vendor", ""),
+            "message": "全部完成" if not failed else "部分失败"}
+
+
+def cmd_usb_burn(adb, args):
+    """USB 直连：烧写分区（危险操作，必须显式 confirm）"""
+    if not args.get("confirm"):
+        raise ApiError("烧写会写设备分区，确认后加 --confirm 再执行")
+    name, img = args.get("partition"), args.get("image")
+    if not name or not img:
+        raise ApiError("需要 partition 与 image")
+    u = _aml(args)
+    return u.burn_partition(name, img, args.get("format") or "normal",
+                            timeout=int(args.get("timeout") or 3600))
+
+
+def cmd_usb_cmd(adb, args):
+    """USB 直连：执行 bootloader 命令（bulkcmd）"""
+    cmdline = args.get("cmd")
+    if not cmdline:
+        raise ApiError("需要 cmd，如 cmd=\"printenv\"")
+    u = _aml(args)
+    return u.bulkcmd(cmdline, timeout=int(args.get("timeout") or 180))
+
+
+def cmd_usb_reset(adb, args):
+    """USB 直连：重启设备"""
+    u = _aml(args)
+    return u.reset()
+
+
+# --------------------------------------------------------------------------
+# 注册表：CLI 与 MCP 共用
+# --------------------------------------------------------------------------
+COMMANDS = {
+    "devices": {
+        "handler": cmd_devices,
+        "help": "检测设备（USB调试/已连接设备）",
+        "params": {},
+    },
+    "connect": {
+        "handler": cmd_connect,
+        "help": "网络连接设备（默认端口5555）",
+        "params": {"ip": "设备IP", "port": "端口，默认5555"},
+    },
+    "disconnect": {
+        "handler": cmd_disconnect,
+        "help": "断开网络连接",
+        "params": {"ip": "可选，指定断开哪个"},
+    },
+    "scan-lan": {
+        "handler": cmd_scan_lan,
+        "help": "扫描局域网内开放ADB端口的设备",
+        "params": {"subnet": "网段，如192.168.1.0/24", "port": "端口，默认5555"},
+    },
+    "info": {
+        "handler": cmd_info,
+        "help": "设备信息/芯片/EMMC容量/root状态",
+        "params": {},
+    },
+    "partitions": {
+        "handler": cmd_partitions,
+        "help": "分区列表（名字/路径/大小）",
+        "params": {"common_only": "只看常用分区"},
+    },
+    "backup": {
+        "handler": cmd_backup,
+        "help": "备份指定分区（stream/stable/parallel）",
+        "params": {"partitions": "分区名，逗号分隔或列表", "out": "输出目录",
+                   "mode": "stream|stable|parallel", "gzip": "是否输出.img.gz，默认true",
+                   "chunk_mb": "稳定模式块大小MB，默认4", "workers": "并行线程数，默认3",
+                   "resume": "稳定模式断点续传，默认true", "quiet": "不打印进度",
+                   "verify": "备份后回读设备MD5校验"},
+    },
+    "backup-emmc": {
+        "handler": cmd_backup_emmc,
+        "help": "整盘备份 EMMC",
+        "params": {"out": "输出目录", "gzip": "是否压缩，默认true", "quiet": "不打印进度"},
+    },
+    "md5": {
+        "handler": cmd_md5,
+        "help": "本地文件/设备分区 MD5 校验",
+        "params": {"file": "本地文件", "partition": "分区名或设备路径"},
+    },
+    "partition-xml": {
+        "handler": cmd_partition_xml,
+        "help": "生成 partition.xml 分区表",
+        "params": {"out": "输出文件", "dir": "输出目录", "backup_dir": "关联备份文件目录"},
+    },
+    "shell": {
+        "handler": cmd_shell,
+        "help": "执行 adb shell 命令",
+        "params": {"cmd": "shell 命令", "timeout": "超时秒数"},
+    },
+    "root": {
+        "handler": cmd_root,
+        "help": "adb root / setenforce 0 / remount rw",
+        "params": {},
+    },
+    "usb-direct": {
+        "handler": cmd_usb_direct,
+        "help": "检测 Amlogic USB 直连设备（仅检测）",
+        "params": {},
+    },
+    "usb-scan": {
+        "handler": cmd_usb_scan,
+        "help": "USB直连：扫描烧录模式设备",
+        "params": {},
+    },
+    "usb-info": {
+        "handler": cmd_usb_info,
+        "help": "USB直连：芯片ID/芯片信息",
+        "params": {},
+    },
+    "usb-partitions": {
+        "handler": cmd_usb_partitions,
+        "help": "USB直连：读dtb解析分区表",
+        "params": {"common_only": "只看常用分区", "dtb_dir": "dtb临时目录"},
+    },
+    "usb-backup": {
+        "handler": cmd_usb_backup,
+        "help": "USB直连：备份分区（自动取dtb里的分区大小）",
+        "params": {"partitions": "分区名，逗号分隔", "out": "输出目录",
+                   "dtb_dir": "dtb临时目录", "size": "强制指定大小(hex)，如0x200000",
+                   "from_dtb": "是否自动从dtb取大小，默认true", "timeout": "超时秒数"},
+    },
+    "usb-burn": {
+        "handler": cmd_usb_burn,
+        "help": "USB直连：烧写分区（危险，需 confirm）",
+        "params": {"partition": "分区名", "image": "镜像路径", "format": "normal|sparse|ubifs",
+                   "confirm": "必须为true", "timeout": "超时秒数"},
+    },
+    "usb-cmd": {
+        "handler": cmd_usb_cmd,
+        "help": "USB直连：执行bootloader命令(bulkcmd)",
+        "params": {"cmd": "bootloader命令", "timeout": "超时秒数"},
+    },
+    "usb-reset": {
+        "handler": cmd_usb_reset,
+        "help": "USB直连：重启设备",
+        "params": {},
+    },
+}
+
+
+def api_call(name, params=None, adb_path=None, serial=None):
+    """供 MCP / 外部程序调用的统一入口"""
+    if name not in COMMANDS:
+        raise ApiError("未知功能：%s（可用：%s）" % (name, ", ".join(COMMANDS)))
+    adb = Adb(adb_path, serial)
+    return COMMANDS[name]["handler"](adb, params or {})
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="stb_api",
+        description="全能机顶盒备份工具（智能体可调用版）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="示例:\n"
+               "  stb_api.py devices\n"
+               "  stb_api.py connect --ip 192.168.1.10\n"
+               "  stb_api.py partitions --common-only\n"
+               "  stb_api.py backup --partitions boot,dtb --out D:\\backup --mode stream\n"
+               "  stb_api.py backup --partitions system,vendor --out D:\\backup --mode parallel\n")
+    p.add_argument("--adb", help="adb 路径")
+    p.add_argument("--serial", help="多设备时指定序列号")
+    p.add_argument("--pretty", action="store_true", help="缩进输出")
+    p.add_argument("-V", "--version", action="version", version="%(prog)s " + VERSION)
+    sub = p.add_subparsers(dest="command")
+
+    sub.add_parser("devices", help=COMMANDS["devices"]["help"])
+
+    sp = sub.add_parser("connect", help=COMMANDS["connect"]["help"])
+    sp.add_argument("--ip", required=True)
+    sp.add_argument("--port", default=str(DEFAULT_PORT))
+
+    sp = sub.add_parser("disconnect", help=COMMANDS["disconnect"]["help"])
+    sp.add_argument("--ip")
+
+    sp = sub.add_parser("scan-lan", help=COMMANDS["scan-lan"]["help"])
+    sp.add_argument("--subnet")
+    sp.add_argument("--port", default=str(DEFAULT_PORT))
+    sp.add_argument("--timeout", default="0.35")
+
+    sub.add_parser("info", help=COMMANDS["info"]["help"])
+
+    sp = sub.add_parser("partitions", help=COMMANDS["partitions"]["help"])
+    sp.add_argument("--common-only", action="store_true")
+
+    sp = sub.add_parser("backup", help=COMMANDS["backup"]["help"])
+    sp.add_argument("--partitions", required=True, help="分区名，逗号分隔")
+    sp.add_argument("--out", required=True, help="输出目录")
+    sp.add_argument("--mode", default="stream", choices=["stream", "stable", "parallel"])
+    sp.add_argument("--gzip", dest="gzip", action="store_true", default=True)
+    sp.add_argument("--no-gzip", dest="gzip", action="store_false")
+    sp.add_argument("--chunk-mb", type=int, default=4)
+    sp.add_argument("--workers", type=int, default=3)
+    sp.add_argument("--no-resume", dest="resume", action="store_false", default=True)
+    sp.add_argument("--verify", action="store_true", help="备份后回读设备MD5校验")
+    sp.add_argument("--quiet", action="store_true")
+
+    sp = sub.add_parser("backup-emmc", help=COMMANDS["backup-emmc"]["help"])
+    sp.add_argument("--out", required=True)
+    sp.add_argument("--device", default="/dev/block/mmcblk0")
+    sp.add_argument("--no-gzip", dest="gzip", action="store_false", default=True)
+    sp.add_argument("--quiet", action="store_true")
+
+    sp = sub.add_parser("md5", help=COMMANDS["md5"]["help"])
+    sp.add_argument("--file")
+    sp.add_argument("--partition")
+
+    sp = sub.add_parser("partition-xml", help=COMMANDS["partition-xml"]["help"])
+    sp.add_argument("--out")
+    sp.add_argument("--dir")
+    sp.add_argument("--backup-dir")
+
+    sp = sub.add_parser("shell", help=COMMANDS["shell"]["help"])
+    sp.add_argument("--cmd", required=True)
+    sp.add_argument("--timeout", default="120")
+
+    sub.add_parser("root", help=COMMANDS["root"]["help"])
+    sub.add_parser("usb-direct", help=COMMANDS["usb-direct"]["help"])
+    sub.add_parser("usb-scan", help=COMMANDS["usb-scan"]["help"])
+    sub.add_parser("usb-info", help=COMMANDS["usb-info"]["help"])
+    sub.add_parser("usb-reset", help=COMMANDS["usb-reset"]["help"])
+
+    sp = sub.add_parser("usb-partitions", help=COMMANDS["usb-partitions"]["help"])
+    sp.add_argument("--common-only", action="store_true")
+    sp.add_argument("--dtb-dir")
+
+    sp = sub.add_parser("usb-backup", help=COMMANDS["usb-backup"]["help"])
+    sp.add_argument("--partitions", required=True)
+    sp.add_argument("--out", required=True)
+    sp.add_argument("--dtb-dir")
+    sp.add_argument("--size")
+    sp.add_argument("--no-dtb", dest="from_dtb", action="store_false", default=True)
+    sp.add_argument("--timeout", default="3600")
+
+    sp = sub.add_parser("usb-burn", help=COMMANDS["usb-burn"]["help"])
+    sp.add_argument("--partition", required=True)
+    sp.add_argument("--image", required=True)
+    sp.add_argument("--format", default="normal")
+    sp.add_argument("--timeout", default="3600")
+    sp.add_argument("--confirm", action="store_true")
+
+    sp = sub.add_parser("usb-cmd", help=COMMANDS["usb-cmd"]["help"])
+    sp.add_argument("--cmd", required=True)
+    sp.add_argument("--timeout", default="180")
+
+    sp = sub.add_parser("call", help="按功能名 + JSON 参数调用（MCP 同款入口）")
+    sp.add_argument("name")
+    sp.add_argument("params", nargs="?", default="{}")
+    sp.add_argument("--pretty", action="store_true")
+
+    sp = sub.add_parser("list", help="列出所有可调用功能")
+    sp.add_argument("--pretty", action="store_true")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 2
+
+    if args.command == "list":
+        out = [{"name": k, "help": v["help"], "params": v["params"]} for k, v in COMMANDS.items()]
+        print(json.dumps({"ok": True, "count": len(out), "functions": out},
+                         ensure_ascii=False, indent=2 if args.pretty else None))
+        return 0
+
+    if args.command == "call":
+        try:
+            params = json.loads(args.params)
+        except json.JSONDecodeError as e:
+            print(json.dumps({"ok": False, "error": "参数不是合法 JSON：%s" % e}, ensure_ascii=False))
+            return 2
+        try:
+            res = api_call(args.name, params, args.adb, args.serial)
+        except ApiError as e:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2 if args.pretty else None))
+        return 0 if res.get("ok") else 1
+
+    params = {k: v for k, v in vars(args).items()
+              if k not in ("adb", "serial", "pretty", "command")}
+    handler = COMMANDS[args.command]["handler"]
+    try:
+        adb = Adb(args.adb, args.serial)
+        res = handler(adb, params)
+    except ApiError as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False,
+                         indent=2 if args.pretty else None))
+        return 1
+    except Exception as e:                     # 兜底：不要吐 traceback 给智能体
+        print(json.dumps({"ok": False, "error": "%s: %s" % (type(e).__name__, e)},
+                         ensure_ascii=False, indent=2 if args.pretty else None))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2 if args.pretty else None))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
