@@ -118,6 +118,24 @@ def log_progress(msg, quiet=False):
         sys.stderr.flush()
 
 
+# 进度回调：GUI 用它画底部进度条，命令行与 MCP 不设置就完全没影响
+_BYTES_HOOK = None
+
+
+def set_bytes_hook(fn):
+    """fn(partition_name, done_bytes, total_bytes)，在备份线程里被调用。"""
+    global _BYTES_HOOK
+    _BYTES_HOOK = fn
+
+
+def _emit_bytes(name, done, total):
+    if _BYTES_HOOK:
+        try:
+            _BYTES_HOOK(name, int(done or 0), int(total or 0))
+        except Exception:
+            pass
+
+
 def human(n):
     try:
         n = float(n)
@@ -201,7 +219,7 @@ def cmd_scan_lan(adb, args):
     if not subnet:
         ip = socket.gethostbyname(socket.gethostname())
         if not ip or ip.startswith("127."):
-            raise ApiError("无法确定本机网段，请用 --subnet 指定，如 192.168.1.0/24")
+            raise ApiError("无法确定本机网段，请用 --subnet 指定，如 192.168.2.0/24")
         subnet = ip.rsplit(".", 1)[0] + ".0/24"
     prefix = subnet.split("/")[0].rsplit(".", 1)[0]
     found, lock = [], threading.Lock()
@@ -482,14 +500,15 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
         if done:
             log_progress("%s 断点续传，从 %s 继续" % (name, human(done)), quiet)
 
-    bs = "%dM" % int(chunk_mb)
+    bs = str(int(chunk_mb) * 1024 * 1024)   # 用字节数：部分机型 toybox dd 不认 4M 这种写法
     sink = _open_sink(tmp_path, use_gzip and mode != "stable")
     hasher = hashlib.md5()          # 原始数据（解压后）的 MD5，用于和设备端比对
+    head = b""                      # 前 64 字节，用来识别 dd 错误文本
+    pos = done
     proc = None
     try:
         if mode == "stable":
             # 分块 dd，块与块之间落盘 + 记进度，中断可续
-            pos = done
             while True:
                 if size and pos >= size:
                     break
@@ -503,6 +522,8 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                     sink.write(buf)
                     got += len(buf)
                     hasher.update(buf)
+                    if not head:
+                        head = buf[:64]
                 proc.wait()
                 if got == 0:
                     break
@@ -512,27 +533,40 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                 if size:
                     log_progress("%s %.1f%% (%s/%s)" % (name, pos * 100.0 / size,
                                                         human(pos), human(size)), quiet)
+                _emit_bytes(name, pos, size)
                 if got < chunk_mb * 1024 * 1024:
                     break
         else:
             # 快速流式：exec-out 直接 dd，边收边写
-            proc = adb.exec_out("dd if=%s bs=%s" % (dev, bs.split("M")[0] + "M"))
+            # 2>/dev/null 必须加：toybox dd 会把 "N+0 records in/out" 统计写到 stderr，
+            # 一旦被合并进 stdout 就会追加到镜像尾部，导致 MD5 对不上
+            proc = adb.exec_out("dd if=%s bs=%s 2>/dev/null" % (dev, bs))
             done = 0
             last = 0
             while True:
+                if size and done >= size:
+                    break
                 buf = proc.stdout.read(4 << 20)
                 if not buf:
                     break
+                if size and done + len(buf) > size:
+                    buf = buf[:size - done]
                 sink.write(buf)
                 done += len(buf)
                 hasher.update(buf)
+                if not head and buf:
+                    head = buf[:64]
                 now = time.time()
-                if now - last > 2:
+                if now - last > 0.3:
                     last = now
+                    _emit_bytes(name, done, size)
                     speed = done / max(now - started, 0.001)
                     log_progress("%s %s / %s  %s/s" % (
                         name, human(done), human(size) if size else "?",
                         human(speed) + "B"), quiet)
+            _emit_bytes(name, done, size)
+            if size and done >= size and proc.poll() is None:
+                proc.kill()          # 够了就收工，避免 dd 继续往管道里灌
             proc.wait()
             if proc.returncode not in (0, None):
                 err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
@@ -550,6 +584,25 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
 
     if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
         raise ApiError("%s 备份失败：备份文件未生成" % name)
+
+    # 防御：dd 的错误文本会被当成数据写进镜像（例如老机型不认 bs=4M），
+    # 或只读到一丁点数据就结束，这时必须报错而不是当成功
+    read_total = pos if mode == "stable" else done
+    bad = None
+    if head:
+        tip = head.decode("utf-8", "replace")
+        if tip.startswith("dd:") or "illegal number" in tip or "Permission denied" in tip:
+            bad = "设备端 dd 执行失败：%s" % tip.strip().splitlines()[0]
+    if bad is None and size and read_total + 4096 < size:
+        bad = "只读到 %s，应为 %s" % (human(read_total), human(size))
+    if bad:
+        for p in (tmp_path, final_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        raise ApiError("%s 备份失败：%s（可尝试「稳定断点续传」模式或先获取 root）" % (name, bad))
 
     # stable 模式最后统一 gzip
     if mode == "stable" and use_gzip:
@@ -571,14 +624,14 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
         "partition": name,
         "device": dev,
         "file": final_path,
-        "bytes_raw": done,
+        "bytes_raw": read_total,
         "bytes_file": fsize,
         "md5_raw": hasher.hexdigest(),
         "md5_file": md5_file,
         "md5": md5_file,
         "elapsed": round(elapsed, 2),
-        "speed": round(done / elapsed / 1048576.0, 2) if elapsed > 0 else None,
-        "size_human": human(done),
+        "speed": round(read_total / elapsed / 1048576.0, 2) if elapsed > 0 else None,
+        "size_human": human(read_total),
     }
 
 
@@ -668,7 +721,7 @@ def cmd_backup_emmc(adb, args):
     proc = None
     done = 0
     try:
-        proc = adb.exec_out("dd if=%s bs=4M" % dev)
+        proc = adb.exec_out("dd if=%s bs=4194304" % dev)
         last = 0
         while True:
             buf = proc.stdout.read(4 << 20)
@@ -948,7 +1001,7 @@ COMMANDS = {
     "scan-lan": {
         "handler": cmd_scan_lan,
         "help": "扫描局域网内开放ADB端口的设备",
-        "params": {"subnet": "网段，如192.168.1.0/24", "port": "端口，默认5555"},
+        "params": {"subnet": "网段，如192.168.2.0/24", "port": "端口，默认5555"},
     },
     "info": {
         "handler": cmd_info,

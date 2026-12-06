@@ -142,7 +142,8 @@ class FakeAdb(object):
             if t.startswith("skip="):
                 skip = int(t.split("=", 1)[1])
             if t.startswith("bs="):
-                bs = int(t[3:].rstrip("M")) * 1024 * 1024
+                v = t.split("=", 1)[1]
+                bs = int(v[:-1]) * 1024 * 1024 if v.upper().endswith("M") else int(v)
         data = self._data_for(dev)
         start = skip * bs
         return FakePopen(data[start:])

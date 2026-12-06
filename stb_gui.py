@@ -50,6 +50,7 @@ START_GREEN = "#2FA84F"   # 开始备份
 PINK = "#F2A6AD"          # 停止
 REFRESH_BLUE = "#3D8BFD"  # 刷新
 ORANGE = "#F08C00"        # 计时
+RED = "#E0483C"           # 失败
 
 # ---------------------------------------------------------------- 字体
 UI = "Microsoft YaHei UI"
@@ -505,6 +506,28 @@ def cfg_path():
     return os.path.join(d, "config.json")
 
 
+def log_path():
+    base = os.environ.get("APPDATA") or app_dir()
+    d = os.path.join(base, "STBBackupTool")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "app.log")
+
+
+def append_log(line):
+    """日志同时落盘，超 2MB 轮转一份 app.log.1，方便远程排查。"""
+    try:
+        p = log_path()
+        if os.path.exists(p) and os.path.getsize(p) > 2 * 1024 * 1024:
+            try:
+                os.replace(p, p + ".1")
+            except Exception:
+                pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
 def load_cfg():
     try:
         with open(cfg_path(), "r", encoding="utf-8") as f:
@@ -549,6 +572,14 @@ class App(object):
         self.verify = tk.BooleanVar(value=bool(cfg.get("verify", True)))
         self.status = tk.StringVar(value="就绪")
         self.part_title = tk.StringVar(value="分区列表")
+        # 底部进度条状态
+        self.prog = 0.0
+        self.backing_up = False
+        self.fail_n = 0
+        self.sel_names = []
+        self.sz = {}
+        self.part_done = {}
+        self.total_bytes = 0
 
         self._build()
         # 高度按内容需求，且不超过桌面可用高度；分区列表自动吃掉差额
@@ -637,11 +668,10 @@ class App(object):
                       highlightthickness=1, highlightbackground="#E2E3E6")
         st.pack(side="bottom", fill="x")
         st.pack_propagate(False)
-        tk.Label(st, textvariable=self.status, bg="#F0F1F3", fg="#3C3F44",
-                 font=FONT).place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(st, text="v%s ｜ 问题反馈 Q 群：%s" % (APP_VERSION, FEEDBACK_QQ),
-                 bg="#F0F1F3", fg="#9AA0A6", font=FONT_S).place(relx=1.0, x=-14,
-                                                               rely=0.5, anchor="e")
+        self.status_cv = tk.Canvas(st, bg="#F0F1F3", highlightthickness=0, bd=0)
+        self.status_cv.pack(fill="both", expand=True)
+        self.status_cv.bind("<Configure>", lambda e: self._draw_status())
+        self.status.trace_add("write", lambda *_: self._draw_status())
 
         # ---------------- 顶部：模式切换 + 连接状态
         top = tk.Frame(self.root, bg=BG)
@@ -688,9 +718,6 @@ class App(object):
         self.btn_root = RoundedButton(r2, "获取 root", kind="outline", height=36,
                                       width=112, surface=WHITE, command=self.on_root)
         self.btn_root.pack(side="left", padx=8)
-        self.lbl_status = tk.Label(r2, textvariable=self.status, bg=WHITE, fg=MUTED,
-                                   font=FONT)
-        self.lbl_status.pack(side="right")
 
         # ---------------- 设备信息（标签灰 + 数值蓝）
         info = self._group("设备信息")
@@ -790,8 +817,10 @@ class App(object):
                 side="left", padx=(0, 26))
 
     def write_log(self, text):
-        self.log.insert("end", "%s %s\n" % (time.strftime("%H:%M:%S"), text))
+        line = "%s %s" % (time.strftime("%H:%M:%S"), text)
+        self.log.insert("end", line + "\n")
         self.log.see("end")
+        append_log("%s %s" % (time.strftime("%Y-%m-%d"), line))
 
     def _set_conn(self, text, color):
         self.lbl_conn.configure(text="● " + text, fg=color)
@@ -812,22 +841,199 @@ class App(object):
                     self._set_conn(payload[0], payload[1])
                 elif kind == "partitions":
                     self._fill_partitions(payload)
+                elif kind == "prog":
+                    self._on_prog(payload)
+                elif kind == "failn":
+                    self.fail_n = int(payload or 0)
+                elif kind == "warn":
+                    messagebox.showwarning("提示", payload)
                 elif kind == "done":
                     if self.busy:
                         self._set_busy(False)
-                    if payload:
+                    was_backup = self.backing_up
+                    if was_backup:
+                        self.backing_up = False
+                        if self.stop_flag.is_set():
+                            self.status.set("已停止 - %d%%" % int(self.prog * 100))
+                        elif self.fail_n:
+                            self.prog = 1.0
+                            self.status.set("100% - 完成（%d 个失败）" % self.fail_n)
+                        else:
+                            self.prog = 1.0
+                            self.status.set("100% - 全部完成")
+                        self._draw_status()
+                        self.lbl_ready.configure(
+                            text="已完成" if not self.fail_n else "有失败",
+                            fg=GREEN if not self.fail_n else RED)
+                        if not self.stop_flag.is_set():
+                            self._done_dialog(len(self.sel_names) - self.fail_n,
+                                              self.fail_n,
+                                              time.time() - self.t0,
+                                              self.out_dir.get())
+                    elif payload:
                         messagebox.showinfo("完成", payload)
                 elif kind == "error":
                     if self.busy:
                         self._set_busy(False)
+                    if self.backing_up:
+                        self.backing_up = False
+                        self.status.set("%d%% - 已中断" % int(self.prog * 100))
+                        self._draw_status()
+                        self.lbl_ready.configure(text="已中断", fg=RED)
                     self.write_log("错误：" + payload)
                     messagebox.showerror("出错了", payload)
         except queue.Empty:
             pass
         self.root.after(120, self._pump)
 
+    def _draw_status(self):
+        cv = getattr(self, "status_cv", None)
+        if cv is None:
+            return
+        try:
+            cv.delete("all")
+            w = max(cv.winfo_width(), 1)
+            h = max(cv.winfo_height(), 1)
+            if self.prog > 0:
+                cv.create_rectangle(0, 0, int(w * min(self.prog, 1.0)), h,
+                                    fill="#90CAF9", outline="")
+            cv.create_text(w // 2, h // 2, text=self.status.get(),
+                           font=FONT, fill="#243042")
+            if self.prog <= 0:
+                cv.create_text(w - 14, h // 2,
+                               text="v%s ｜ 问题反馈 Q 群：%s" % (APP_VERSION, FEEDBACK_QQ),
+                               font=FONT_S, fill="#9AA0A6", anchor="e")
+        except Exception:
+            pass
+
+    def _begin_progress(self, names, with_bytes=True):
+        """按选中分区总字节数初始化进度，并挂上字节回调。"""
+        self.sel_names = list(names)
+        self.sz = {p.get("name"): int(p.get("size") or 0) for p in self.partitions}
+        self.total_bytes = sum(self.sz.get(n, 0) for n in self.sel_names)
+        self.part_done = {}
+        self.prog = 0.0
+        self.fail_n = 0
+        self.backing_up = True
+        if with_bytes:
+            stb_api.set_bytes_hook(lambda n, d, t: self.q.put(("prog", (n, d, t))))
+            self.status.set("0% - 准备备份")
+        else:
+            stb_api.set_bytes_hook(None)
+            self.total_bytes = 0
+            self.status.set("备份中")
+        self.lbl_ready.configure(text="备份中", fg=ORANGE)
+        self._draw_status()
+
+    def _reset_progress(self):
+        stb_api.set_bytes_hook(None)
+        self.backing_up = False
+        self.prog = 0.0
+        self.fail_n = 0
+        self.part_done = {}
+        self.total_bytes = 0
+
+    def _end_progress(self):
+        stb_api.set_bytes_hook(None)
+        self.backing_up = False
+
+    def _on_prog(self, payload):
+        try:
+            name, pos, size = payload
+            self.part_done[name] = max(self.part_done.get(name, 0), pos)
+            if self.total_bytes <= 0:
+                self.status.set("备份中")
+                return
+            done = 0
+            finished = 0
+            for n in self.sel_names:
+                total = self.sz.get(n, 0)
+                got = self.part_done.get(n, 0)
+                if total and got >= total:
+                    done += total
+                    finished += 1
+                else:
+                    done += got
+            pct = min(99, int(done * 100 / self.total_bytes))
+            self.prog = pct / 100.0
+            self.status.set("%d%% - 正在备份 %s（%d/%d）"
+                            % (pct, name, finished, len(self.sel_names)))
+            self._draw_status()
+        except Exception:
+            pass
+
+    def _dur_text(self, sec):
+        sec = int(max(sec, 0))
+        if sec < 60:
+            return "%d秒" % sec
+        m, s = divmod(sec, 60)
+        if m < 60:
+            return "%d分%d秒" % (m, s)
+        h, m = divmod(m, 60)
+        return "%d时%d分" % (h, m)
+
+    def _done_dialog(self, ok_n, fail_n, secs, folder):
+        """备份完成提示，样式对齐原工具：蓝圆图标 + 成功/用时 + 保存位置。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("完成")
+        dlg.configure(bg=WHITE)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        try:
+            dlg.iconbitmap(_icon_path())
+        except Exception:
+            pass
+        w, h = 620, 268
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - h) // 3
+        dlg.geometry("%dx%d" % (w, h))
+        # 位置等窗口映射后再落一次，避免被 WM 重置到左上角
+        dlg.after(80, lambda: dlg.geometry("+%d+%d" % (max(x, 0), max(y, 0))))
+
+        ic = tk.Canvas(dlg, width=48, height=48, bg=WHITE, highlightthickness=0)
+        ic.place(x=26, y=26)
+        ic.create_oval(2, 2, 46, 46, fill="#1E88E5", outline="")
+        ic.create_text(24, 25, text="i", fill=WHITE, font=(UI, 19, "bold"))
+
+        box = tk.Frame(dlg, bg=WHITE)
+        box.place(x=92, y=22, width=w - 116, height=h - 96)
+        tk.Label(box, text="备份完成！", bg=WHITE, fg="#1B1D21",
+                 font=(UI, 12, "bold"), anchor="w").pack(fill="x")
+        tk.Label(box, text="成功：%d 个分区" % ok_n, bg=WHITE, fg="#33363B",
+                 font=FONT, anchor="w").pack(fill="x", pady=(8, 2))
+        if fail_n:
+            tk.Label(box, text="失败：%d 个分区" % fail_n, bg=WHITE, fg=RED,
+                     font=FONT, anchor="w").pack(fill="x", pady=(0, 2))
+        tk.Label(box, text="用时：%s" % self._dur_text(secs), bg=WHITE, fg="#33363B",
+                 font=FONT, anchor="w").pack(fill="x", pady=(0, 2))
+        tk.Label(box, text="保存位置：", bg=WHITE, fg="#33363B",
+                 font=FONT, anchor="w").pack(fill="x", pady=(10, 2))
+        path = tk.Label(box, text=os.path.normpath(folder or ""), bg=WHITE, fg="#5B5F66",
+                        font=FONT_S, anchor="w", justify="left", wraplength=w - 130)
+        path.pack(fill="x")
+
+        btn = RoundedButton(dlg, "OK", kind="outline", width=104, height=36,
+                            radius=6, surface=WHITE, command=dlg.destroy)
+        btn.place(relx=1.0, rely=1.0, x=-18, y=-18, anchor="se")
+        dlg.bind("<Return>", lambda e: dlg.destroy())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        btn.focus_set()
+        dlg.lift()
+        try:
+            dlg.attributes("-topmost", True)
+            dlg.after(300, lambda: dlg.attributes("-topmost", False))
+        except Exception:
+            pass
+        dlg.focus_force()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+
     def _set_busy(self, busy):
         self.busy = busy
+        if busy and not self.backing_up:
+            self._reset_progress()
         state = "disabled" if busy else "normal"
         for b in (self.btn_detect, self.btn_reset, self.btn_start, self.btn_root,
                   self.btn_common, self.btn_all, self.btn_none, self.btn_browse):
@@ -874,7 +1080,7 @@ class App(object):
         """启动即尝试连上上次的设备（同原工具行为）。"""
         if self.mode.get() == "direct":
             return
-        self.status.set("自动连接中…")
+        self.status.set("正在自动连接")
         ip, port = self.ip.get(), self.port.get() or "5555"
 
         def job():
@@ -992,7 +1198,7 @@ class App(object):
     # -------------------------------------------------------------- actions
     def on_scan_lan(self):
         self._set_busy(True)
-        self.status.set("扫描局域网…")
+        self.status.set("正在扫描局域网")
 
         def job():
             res = stb_api.api_call("scan-lan", {"port": self.port.get() or "5555"})
@@ -1004,7 +1210,7 @@ class App(object):
 
     def on_detect(self):
         self._set_busy(True)
-        self.status.set("检测中…")
+        self.status.set("正在检测设备")
         mode = self.mode.get()
 
         def job():
@@ -1017,7 +1223,7 @@ class App(object):
                 except Exception as e:
                     scan = {"connected": False, "hint": str(e), "raw": ""}
                 if not scan.get("connected"):
-                    # 认一下插上来的到底是谁：给厂商专属提示
+                    # 认一下插上来的到底是谁：给厂商专属提示（找不到设备属于正常情况，不当报错）
                     try:
                         det = usb_direct.detect()
                     except Exception:
@@ -1030,12 +1236,19 @@ class App(object):
                             d0["vendor_name"], d0["vid"] or "?", d0["pid"] or "?",
                             d0.get("status") or "?")))
                         msg.append(usb_direct.channel_hint(d0["vendor"]))
-                    self.q.put(("log", scan.get("raw") or ""))
-                    raise RuntimeError("\n".join(msg))
+                    else:
+                        msg.append("系统里没有任何晶晨 / 瑞芯微 / 全志 USB 设备："
+                                   "先换一根数据线，插主机后置 USB2.0 口，再让盒子进烧录模式。")
+                    self.q.put(("log", (scan.get("raw") or "").strip()))
+                    self.q.put(("conn", ("USB 未连接", "#AEB3BA")))
+                    self.q.put(("status", "未检测到设备"))
+                    self.q.put(("warn", "\n".join(msg)))
+                    self.q.put(("done", None))
+                    return
                 self.usb_vendor = vendor
                 self.q.put(("log", "检测到 %s 设备：%s" % (vname, scan.get("devices"))))
                 self.q.put(("conn", ("USB 已连接（%s）" % vname, GREEN)))
-                self.q.put(("status", "读取分区表…"))
+                self.q.put(("status", "正在读取分区表"))
                 res = stb_api.api_call("usb-partitions", {"vendor": vendor})
                 self.q.put(("partitions", res["partitions"]))
                 if res.get("note"):
@@ -1045,7 +1258,7 @@ class App(object):
                 return
 
             if mode == "net":
-                self.q.put(("status", "连接 %s…" % self.ip.get()))
+                self.q.put(("status", "正在连接 %s:%s" % (self.ip.get(), self.port.get())))
                 c = stb_api.api_call("connect", {"ip": self.ip.get(),
                                                  "port": self.port.get()})
                 self.q.put(("log", "连接成功：%s" % c["message"]))
@@ -1184,7 +1397,7 @@ class App(object):
         os.makedirs(out, exist_ok=True)
         self._set_busy(True)
         self.stop_flag.clear()
-        self.status.set("备份中…")
+        self._begin_progress(names, with_bytes=(self.mode.get() != "direct"))
         mode = self.mode.get()
         save_cfg({"ip": self.ip.get(), "port": self.port.get(), "out": out,
                   "mode": self.backup_mode.get(), "gzip": bool(self.use_gzip.get()),
@@ -1210,13 +1423,15 @@ class App(object):
                     (item.get("md5_raw") or item.get("md5_file") or "")[:12])))
             for item in res.get("failed", []):
                 self.q.put(("log", "✘ %s：%s" % (item["partition"], item["error"])))
+            self.q.put(("failn", len(res.get("failed", []))))
             self.q.put(("done", res.get("message") or "完成"))
         self.run_bg(job)
 
     def on_stop(self):
         self.stop_flag.set()
         self.q.put(("log", "已请求停止（当前分区写完后生效）"))
-        self.status.set("停止中…")
+        self.status.set("正在停止")
+        self.lbl_ready.configure(text="停止中", fg=ORANGE)
 
     def on_partition_xml(self):
         self._set_busy(True)
