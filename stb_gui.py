@@ -34,7 +34,7 @@ import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.0.5"
+APP_VERSION = "0.0.6"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色

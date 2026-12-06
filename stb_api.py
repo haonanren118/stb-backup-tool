@@ -409,7 +409,7 @@ def cmd_scan_lan(adb, args):
     if not subnet:
         ip = socket.gethostbyname(socket.gethostname())
         if not ip or ip.startswith("127."):
-            raise ApiError("无法确定本机网段，请用 --subnet 指定，如 192.168.2.0/24")
+            raise ApiError("无法确定本机网段，请用 --subnet 指定，如 192.168.1.0/24")
         subnet = ip.rsplit(".", 1)[0] + ".0/24"
     prefix = subnet.split("/")[0].rsplit(".", 1)[0]
     found, lock = [], threading.Lock()
@@ -441,7 +441,42 @@ CHIP_MAP = [
     (r"^(sun\d|allwinner)", "Allwinner"),
     (r"^(msm|sdm|sm\d|qcom|kona|gracelte)", "Qcom"),
     (r"^(mt\d|mediatek)", "MediaTek"),
+    (r"^(mstar|msd)", "MStar"),
 ]
+
+# SoC 型号：几个平台把型号直接写在属性或 /proc 里，按正则抓出来
+SOC_RE = re.compile(
+    r"(S905[A-Z0-9]*|S912|S922[A-Z]*|A311D"          # Amlogic
+    r"|RK\d{3,4}[A-Z]*"                              # Rockchip（RK3128/RK3328/RK3566/RK3588/RK1808）
+    r"|MT\d{4}[A-Z]*"                                # MediaTek（MT8695 等）
+    r"|MSD\d+[A-Z]*"                                 # MStar
+    r"|Hi37[0-9]{2}[A-Z0-9]*)", re.I)                # HiSilicon
+
+# 全志只暴露平台 ID（sun50iw6），型号得靠 ID 反推；表里没有的原样显示，不猜
+SUN_RE = re.compile(r"(sun\d+i?w\d+)", re.I)
+SUN_MODELS = {
+    "sun4i": "A10", "sun5i": "A13", "sun6i": "A31", "sun7i": "A20",
+    "sun8iw5": "A33", "sun8iw6": "A83T", "sun8iw7": "H3",
+    "sun50iw1": "A64", "sun50iw2": "H5", "sun50iw6": "H6",
+    "sun50iw9": "H616/H618", "sun50iw10": "A100",
+    "sun55iw3": "T527", "sun20iw1": "D1",
+}
+
+
+def _detect_soc(texts):
+    """从一串候选文本里抓 SoC 型号；直接命中的优先，全志平台 ID 兜底"""
+    for txt in texts:
+        m = SOC_RE.search(txt or "")
+        if m:
+            v = m.group(1)
+            # 海思型号本身大小写规范（Hi3798MV300），其余统一大写（s905l3a -> S905L3A）
+            return v if v[:2].lower() == "hi" else v.upper()
+    for txt in texts:
+        m = SUN_RE.search(txt or "")
+        if m:
+            sid = m.group(1).lower()
+            return SUN_MODELS.get(sid, m.group(1))
+    return ""
 
 
 def _chip_name(hardware, soc, brand):
@@ -484,24 +519,18 @@ def cmd_info(adb, args):
         "hardware": info["ro.hardware"],
     }
 
-    # SoC 型号（如 S905L3A）：海思的 /proc 里只有平台代号（bigfish），
-    # 型号在 ro.product.device（如 Hi3798MV300），所以先查属性再查 /proc
-    soc = ""
-    texts = [info["ro.product.device"]]
+    # SoC 型号（如 S905L3A）：海思把型号放在 ro.product.device（Hi3798MV300），
+    # Amlogic 常见放在 ro.board.platform（S905L3A），全志只有平台 ID（sun50iw6），
+    # 所以属性优先、/proc 兜底
+    texts = [info["ro.product.device"], info["ro.board.platform"],
+             info["ro.product.board"], info["ro.hardware"]]
     for probe in ("cat /proc/msp/sys", "cat /proc/device-tree/compatible",
                   "cat /proc/cpuinfo"):
         try:
             texts.append(adb.sh(probe, timeout=15))
         except ApiError:
             continue
-    for txt in texts:
-        m = re.search(r"(S905[A-Z0-9]*|S912|S922[A-Z]*|A311D|RK3[0-9]{3}[A-Z]*|MSD3[0-9A-Z]+|Hi37[0-9]{2}[A-Z0-9]*)",
-                      txt or "", re.I)
-        if m:
-            v = m.group(1)
-            # 海思型号本身大小写规范（Hi3798MV300），其余统一大写（s905l3a -> S905L3A）
-            soc = v if v[:2].lower() == "hi" else v.upper()
-            break
+    soc = _detect_soc(texts)
     out["soc"] = soc
     # 芯片厂商（样品显示 Amlogic）：优先 ro.hardware，其次品牌
     out["chip"] = _chip_name(info["ro.hardware"], soc, info["ro.product.brand"])
@@ -1842,7 +1871,7 @@ COMMANDS = {
     "scan-lan": {
         "handler": cmd_scan_lan,
         "help": "扫描局域网内开放ADB端口的设备",
-        "params": {"subnet": "网段，如192.168.2.0/24", "port": "端口，默认5555"},
+        "params": {"subnet": "网段，如192.168.1.0/24", "port": "端口，默认5555"},
     },
     "info": {
         "handler": cmd_info,

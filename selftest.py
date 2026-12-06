@@ -133,7 +133,7 @@ class FakeAdb(object):
 
     def run(self, args, timeout=60, text=True):
         if args[:1] == ["devices"]:
-            return {"code": 0, "stdout": "List of devices attached\n192.168.2.8:5555\tdevice\n\n", "stderr": ""}
+            return {"code": 0, "stdout": "List of devices attached\n192.168.1.10:5555\tdevice\n\n", "stderr": ""}
         return {"code": 0, "stdout": "", "stderr": ""}
 
     def exec_out(self, cmdline, timeout=None):
