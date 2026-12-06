@@ -36,10 +36,78 @@ except Exception:  # 非 Windows / 独立运行兜底
 
 VERSION = "1.0.0"
 DEFAULT_PORT = 5555
-COMMON_PARTS = [
-    # 「常用」＝系统必需分区，刷机/救砖够用，不含 data（用户数据，体积最大）
-    "bootloader", "boot", "system", "vendor", "product",
+COMMON_ROLES = [
+    # 「常用」按角色匹配，不做芯片白名单：各家分区名不同，命中什么勾什么
+    # 顺序＝优先级；同角色内先命中先算，避免 system 和 super 同时勾上
+    ("bootloader", ("bootloader", "uboot", "u-boot", "preloader", "miniloader",
+                    "sbl", "xbl", "lk", "fastboot", "fsbl")),
+    ("boot", ("boot", "kernel", "bootimg")),
+    ("recovery", ("recovery",)),
+    ("dtbo", ("dtbo", "dtb", "odmdtbo")),
+    ("env", ("env", "uboot-env", "ubootenv", "uboot_env")),
+    ("vbmeta", ("vbmeta",)),
+    ("misc", ("misc",)),
+    ("system", ("system", "super", "system_ext")),
+    ("vendor", ("vendor",)),
+    ("product", ("product", "odm")),
 ]
+# 兼容旧接口：展开后的同义词集合（判断仍走 pick_common，避免 super 被误当 system）
+COMMON_PARTS = sorted({n for _, names in COMMON_ROLES for n in names})
+
+_SLOT_SUFFIX = ("_a", "_b", "_slot0", "_slot1", "-a", "-b")
+
+
+def _base_part_name(name):
+    n = (name or "").lower().strip()
+    for suf in _SLOT_SUFFIX:
+        if n.endswith(suf) and len(n) > len(suf):
+            return n[: -len(suf)]
+    return n
+
+
+def pick_common(parts):
+    """挑出「常用」分区：Amlogic / 瑞芯微 / 全志 / 海思 / MTK 通用。
+
+    保证救砖必需项：引导（bootloader/uboot/preloader/lk）、内核（boot）、
+    校验（vbmeta）、设备树（dtbo/dtb）、启动环境（env）、系统三件套
+    （system、vendor、product）。一个角色都没命中时退化到「小分区」兜底。"""
+    base = {}
+    for p in parts:
+        base.setdefault(_base_part_name(p["name"]), []).append(p["name"])
+    picked = []
+    for _role, cands in COMMON_ROLES:
+        for cand in cands:
+            hits = base.get(cand)
+            if hits:
+                # A/B 双槽：只取当前槽（优先 _a），不然整个系统要备两份
+                if len(hits) > 1:
+                    hits = sorted(hits, key=lambda x: (0 if x.lower().endswith(("_a", "-a")) else 1, x))
+                    hits = hits[:1]
+                picked.extend(hits)
+                break
+    if len(picked) < 3:
+        # 未知芯片：名字对不上，就按「小分区、剔除用户数据」兜底
+        skip = {"data", "userdata", "cache", "reserved", "metadata",
+                "mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"}
+        for p in parts:
+            n = _base_part_name(p["name"])
+            if n in skip or n.startswith("mmcblk0p"):
+                continue
+            if p.get("size") and p["size"] <= (512 << 20):
+                picked.append(p["name"])
+    # 兜底仍没凑够体积：补上最大的非用户数据分区，保证系统能救回来
+    chosen = set(picked)
+    got = sum(p.get("size") or 0 for p in parts if p["name"] in chosen)
+    if got < (500 << 20):
+        skip = {"data", "userdata", "cache", "reserved", "metadata",
+                "mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"}
+        rest = [p for p in parts
+                if p["name"] not in chosen and _base_part_name(p["name"]) not in skip
+                and not _base_part_name(p["name"]).startswith("mmcblk0p")
+                and (p.get("size") or 0) > 0]
+        if rest:
+            picked.append(max(rest, key=lambda p: p["size"])["name"])
+    return set(picked)
 BY_NAME_DIRS = [
     "/dev/block/by-name",
     "/dev/block/platform/mstar_mci.0/by-name",
@@ -511,6 +579,9 @@ def collect_partitions(adb):
                 continue
             parts.append({"name": node, "path": "/dev/block/" + node, "size": size,
                           "size_human": human(size), "common": False})
+    _cs = pick_common(parts)
+    for p in parts:
+        p["common"] = p["name"] in _cs
 
     bootargs = ""
     try:
