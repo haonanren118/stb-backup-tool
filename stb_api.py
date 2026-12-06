@@ -459,7 +459,8 @@ def _chip_name(hardware, soc, brand):
 
 def cmd_info(adb, args):
     """设备信息 + 芯片 + EMMC 容量（对应：设备信息 / 检测芯片 / 获取EMMC大小）"""
-    props = ["ro.product.model", "ro.product.brand", "ro.build.version.release",
+    props = ["ro.product.model", "ro.product.brand", "ro.product.manufacturer",
+             "ro.product.device", "ro.build.version.release",
              "ro.build.version.sdk", "ro.board.platform", "ro.product.board", "ro.hardware"]
     # 逐项带键输出：老盒子（4.4）里有的属性为空，按行号对齐会把值串位
     cmd = "; ".join('echo "%s=$(getprop %s)"' % (p, p) for p in props)
@@ -476,25 +477,30 @@ def cmd_info(adb, args):
     out = {
         "ok": True,
         "model": info["ro.product.model"],
-        "brand": info["ro.product.brand"],
+        "brand": info["ro.product.manufacturer"] or info["ro.product.brand"],
         "android": info["ro.build.version.release"],
         "sdk": info["ro.build.version.sdk"],
         "platform": info["ro.board.platform"] or info["ro.product.board"],
         "hardware": info["ro.hardware"],
     }
 
-    # SoC 型号（如 S905L3A）：Amlogic 走 /proc/cpuinfo + /proc/msp/sys
+    # SoC 型号（如 S905L3A）：海思的 /proc 里只有平台代号（bigfish），
+    # 型号在 ro.product.device（如 Hi3798MV300），所以先查属性再查 /proc
     soc = ""
+    texts = [info["ro.product.device"]]
     for probe in ("cat /proc/msp/sys", "cat /proc/device-tree/compatible",
                   "cat /proc/cpuinfo"):
         try:
-            txt = adb.sh(probe, timeout=15)
+            texts.append(adb.sh(probe, timeout=15))
         except ApiError:
             continue
-        m = re.search(r"(S905[A-Z0-9]*|S912|S922[A-Z]*|A311D|RK3[0-9]{3}[A-Z]*|MSD3[0-9A-Z]+)",
-                      txt, re.I)
+    for txt in texts:
+        m = re.search(r"(S905[A-Z0-9]*|S912|S922[A-Z]*|A311D|RK3[0-9]{3}[A-Z]*|MSD3[0-9A-Z]+|Hi37[0-9]{2}[A-Z0-9]*)",
+                      txt or "", re.I)
         if m:
-            soc = m.group(1).upper()
+            v = m.group(1)
+            # 海思型号本身大小写规范（Hi3798MV300），其余统一大写（s905l3a -> S905L3A）
+            soc = v if v[:2].lower() == "hi" else v.upper()
             break
     out["soc"] = soc
     # 芯片厂商（样品显示 Amlogic）：优先 ro.hardware，其次品牌
