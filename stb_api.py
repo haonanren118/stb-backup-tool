@@ -1163,23 +1163,19 @@ def cmd_backup(adb, args):
             failed.append({"partition": n, "error": str(e)})
 
     if mode == "stable" or len(adbs) == 1:
-        # 单链路：大分区先开工，速度够时单条流就够；workers 留作手动加大并发
-        order = sorted(names, key=lambda n: szmap.get(n, 0), reverse=True)
-        if len(order) > 1 and workers > 1:
+        # 单链路：严格按分区列表顺序走（勾选顺序即备份顺序）
+        if len(names) > 1 and workers > 1:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(workers, len(order))) as pool:
-                list(pool.map(lambda n: _do(adbs[0], n), order))
+            with ThreadPoolExecutor(max_workers=min(workers, len(names))) as pool:
+                list(pool.map(lambda n: _do(adbs[0], n), names))
         else:
-            for n in order:
+            for n in names:
                 _do(adbs[0], n)
     else:
-        # 多链路：按大小从大到小，贪心分配给当前负载最小的链路，各链路并行跑
+        # 多链路：仍按列表顺序轮流分配到各链路，顺序不乱，链路之间并行
         buckets = [[] for _ in adbs]
-        load = [0] * len(adbs)
-        for n in sorted(names, key=lambda x: szmap.get(x, 0), reverse=True):
-            i = load.index(min(load))
-            buckets[i].append(n)
-            load[i] += max(1, szmap.get(n, 0))
+        for idx, n in enumerate(names):
+            buckets[idx % len(adbs)].append(n)
 
         def run_link(i):
             for n in buckets[i]:
@@ -1192,7 +1188,7 @@ def cmd_backup(adb, args):
         for t in ths:
             t.join()
 
-    results.sort(key=lambda r: r["partition"])
+    results.sort(key=lambda r: names.index(r["partition"]) if r["partition"] in names else 999)
     # 备份后回读设备端 MD5 做校验（对应原工具的「校验MD5」）
     if args.get("verify"):
         from concurrent.futures import ThreadPoolExecutor
