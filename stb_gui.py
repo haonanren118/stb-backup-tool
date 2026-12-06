@@ -833,9 +833,8 @@ class App(object):
         items = [("型号", None), ("品牌", None), ("芯片", None),
                  ("Android", None), ("SDK", None), ("平台", None)]
         if info:
-            # 芯片栏带上具体型号（HiSilicon Hi3798MV300），只有厂商名时保持原样
-            chip_txt = " ".join(dict.fromkeys(
-                x for x in (info.get("chip"), info.get("soc")) if x))
+            # 有具体型号就只显示型号（Hi3798MV300），没有才退回厂商名
+            chip_txt = info.get("soc") or info.get("chip")
             items = [("型号", info.get("model")), ("品牌", info.get("brand")),
                      ("芯片", chip_txt), ("Android", info.get("android")),
                      ("SDK", info.get("sdk")), ("平台", info.get("platform"))]
