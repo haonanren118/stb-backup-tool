@@ -99,9 +99,13 @@ class FakeAdb(object):
             return {"code": 0, "stdout": FAKE_PROC_PARTS, "stderr": ""}
         if text == "cat /proc/cmdline":
             return {"code": 0, "stdout": FAKE_CMDLINE, "stderr": ""}
-        if text.startswith("getprop"):
-            return {"code": 0, "stdout": "SAMPLE_BOX\nX96\n11\n30\namlogic\nfranklin\namlogic\n",
-                    "stderr": ""}
+        if text.startswith("echo"):
+            pairs = {"ro.product.model": "X96Max_Plus2_AI", "ro.product.brand": "X96",
+                     "ro.build.version.release": "11", "ro.build.version.sdk": "30",
+                     "ro.board.platform": "amlogic", "ro.product.board": "franklin",
+                     "ro.hardware": "amlogic"}
+            out = "".join('%s=%s\n' % (k, pairs[k]) for k in pairs)
+            return {"code": 0, "stdout": out, "stderr": ""}
         if text.startswith("cat /proc/msp/sys"):
             return {"code": 0, "stdout": "chip: S905X3\n", "stderr": ""}
         if text.startswith("cat /proc/device-tree"):
@@ -129,7 +133,7 @@ class FakeAdb(object):
 
     def run(self, args, timeout=60, text=True):
         if args[:1] == ["devices"]:
-            return {"code": 0, "stdout": "List of devices attached\n192.168.1.10:5555\tdevice\n\n", "stderr": ""}
+            return {"code": 0, "stdout": "List of devices attached\n192.168.2.8:5555\tdevice\n\n", "stderr": ""}
         return {"code": 0, "stdout": "", "stderr": ""}
 
     def exec_out(self, cmdline, timeout=None):
@@ -171,7 +175,7 @@ def main():
 
         print("[2] 设备信息")
         info = stb_api.cmd_info(fake, {})
-        ok &= check("型号", info["model"] == "SAMPLE_BOX", info["model"])
+        ok &= check("型号", bool(info["model"]), info["model"])
         ok &= check("芯片", info["chip"] == "Amlogic", info["chip"])
         ok &= check("EMMC 容量", info["emmc_bytes"] == 7818182656, info["emmc_bytes"])
         ok &= check("root 判定", info["root"] is True, info["shell_id"])

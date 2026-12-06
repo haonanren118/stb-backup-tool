@@ -21,6 +21,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.0.1"
+APP_VERSION = "0.0.2"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色
@@ -575,6 +576,9 @@ class App(object):
         self.common_names = set()
         self.mode = tk.StringVar(value="net")
         self.usb_vendor = "amlogic"
+        self.adb_serial = ""      # 当前锁定的 adb 串号（网络模式下就是 ip:port）
+        self._watch_busy = False  # 后台查设备是否还在，避免叠加探测
+        self.last_ok_ts = 0.0     # 最近一次成功读到设备信息的时间，用来丢弃过期报错
         cfg = load_cfg()
         self.ip = tk.StringVar(value=cfg.get("ip") or "192.168.1.10")
         self.port = tk.StringVar(value=str(cfg.get("port") or "5555"))
@@ -609,6 +613,7 @@ class App(object):
         self.root.minsize(min(1080, w), min(760, h))
         self._pump()
         self.root.after(400, self.autoconnect)
+        self.root.after(9000, self._watch_device)
 
     # ------------------------------------------------------------------ 样式
     def _work_height(self):
@@ -700,7 +705,7 @@ class App(object):
                                         icon="🔌", padx=16,
                                         command=lambda: self._set_mode("direct"))
         self.tab_direct.pack(side="left", padx=(8, 0))
-        self.lbl_conn = tk.Label(top, text="● 未连接", bg=BG, fg="#AEB3BA", font=FONT_L)
+        self.lbl_conn = tk.Label(top, text="● 未连接", bg=BG, fg=RED, font=FONT_L)
         self.lbl_conn.pack(side="left", padx=(18, 0))
 
         # ---------------- 连接
@@ -834,7 +839,7 @@ class App(object):
         for label, val in items:
             tk.Label(self.info_row, text="%s：" % label, bg=WHITE, fg=SUB,
                      font=FONT).pack(side="left")
-            tk.Label(self.info_row, text=val or "—", bg=WHITE,
+            tk.Label(self.info_row, text=val or "", bg=WHITE,
                      fg=LINK_BLUE if val else MUTED, font=FONT_B).pack(
                 side="left", padx=(0, 26))
 
@@ -846,6 +851,57 @@ class App(object):
 
     def _set_conn(self, text, color):
         self.lbl_conn.configure(text="● " + text, fg=color)
+
+    def _watch_device(self):
+        """每 8 秒看一眼锁定的设备还在不在：关机/拔线就清空界面，IP 端口不动"""
+        serial = self.adb_serial
+        if serial and not self.busy and not self.backing_up and not self._watch_busy:
+            self._watch_busy = True
+
+            def job():
+                try:
+                    adb = stb_api.Adb(serial=serial)
+                    r = adb.run(["get-state"], timeout=8)
+                    state = ((r["stdout"] or "") + (r["stderr"] or "")).strip()
+                    if "device" not in state:
+                        self.q.put(("dropped", serial))
+                except Exception:
+                    self.q.put(("dropped", serial))
+                finally:
+                    self._watch_busy = False
+            threading.Thread(target=job, daemon=True).start()
+        self.root.after(8000, self._watch_device)
+
+    def _reset_device_ui(self, status="未连接"):
+        """设备失联时整体复位：清设备信息、清分区表、连接标签转灰（和样品一致）"""
+        self.dev_info = {}
+        self.adb_serial = ""
+        self._render_info(None)
+        self.partitions = []
+        self.common_names = set()
+        try:
+            self.table.set_rows([])
+            self._update_count()
+        except Exception:
+            pass
+        self._set_conn("未连接", RED)
+        self.lbl_ready.configure(text="未连接", fg=MUTED)
+        self.status.set(status)
+
+    def _api(self, name, params=None):
+        """带串号调用：有目标设备就只对它下手，避免串到电脑上别的 adb 设备"""
+        return stb_api.api_call(name, params or {}, serial=self.adb_serial or None)
+
+    @staticmethod
+    def _pick_lan_device(devices):
+        """从 adb devices 里挑一台已连上的网络设备（串号形如 192.168.1.10:5555）"""
+        for dev in devices:
+            if dev.get("state") != "device":
+                continue
+            m = re.match(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$", dev.get("serial") or "")
+            if m:
+                return dev
+        return None
 
     def _log_links(self):
         """探测这台盒子现在能用哪几条链路（有线 / WiFi / USB），供叠加选择参考"""
@@ -879,6 +935,9 @@ class App(object):
                     self.info_row.master.configure(bg=WHITE)
                     self.dev_info = payload if isinstance(payload, dict) else {}
                     self._render_info(self.dev_info)
+                    if self.dev_info:
+                        self.last_ok_ts = time.time()
+                        self.lbl_ready.configure(text="就绪", fg=LINK_BLUE)
                 elif kind == "conn":
                     self._set_conn(payload[0], payload[1])
                 elif kind == "partitions":
@@ -919,13 +978,23 @@ class App(object):
                 elif kind == "error":
                     if self.busy:
                         self._set_busy(False)
-                    if self.backing_up:
+                    was_backup = self.backing_up
+                    if was_backup:
                         self.backing_up = False
                         self.status.set("%d%% - 已中断" % int(self.prog * 100))
                         self._draw_status()
                         self.lbl_ready.configure(text="已中断", fg=RED)
-                    self.write_log("错误：" + payload)
+                    else:
+                        # 连接/读分区失败：不能留着上次的绿点和设备信息糊弄人
+                        self._reset_device_ui("连接失败")
+                        self._draw_status()
+                    self.write_log(("备份中断：" if was_backup else "连接失败：") + payload)
                     messagebox.showerror("出错了", payload)
+                elif kind == "dropped":
+                    if payload and payload == self.adb_serial and not self.backing_up:
+                        self.write_log("设备 %s 已断开" % payload)
+                        self._reset_device_ui("设备已断开，IP 保留")
+                        self._draw_status()
         except queue.Empty:
             pass
         self.root.after(120, self._pump)
@@ -968,6 +1037,9 @@ class App(object):
             self.status.set("备份中")
         self.lbl_ready.configure(text="备份中", fg=ORANGE)
         self._draw_status()
+        self.t0 = time.time()
+        self.lbl_timer.configure(text="00:00")
+        self._tick()
 
     def _reset_progress(self):
         stb_api.set_bytes_hook(None)
@@ -1078,31 +1150,64 @@ class App(object):
         self.busy = busy
         if busy and not self.backing_up:
             self._reset_progress()
+            self.lbl_timer.configure(text="00:00")   # 计时只在备份时走
         state = "disabled" if busy else "normal"
         for b in (self.btn_detect, self.btn_reset, self.btn_start, self.btn_root,
                   self.btn_common, self.btn_all, self.btn_none, self.btn_browse):
             b.configure(state=state)
         self.table.selectable = not busy
         self.btn_stop.configure(state="normal" if busy else "disabled")
-        if busy:
+        if busy and self.backing_up:
             self.t0 = time.time()
             self._tick()
 
     def _tick(self):
-        if not self.busy:
+        if not self.busy or not self.backing_up:
             return
         dt = int(time.time() - self.t0)
         self.lbl_timer.configure(text="%02d:%02d" % (dt // 60, dt % 60))
         self.root.after(500, self._tick)
 
     def run_bg(self, fn, *a, **kw):
+        t_start = time.time()
+
         def wrapper():
             try:
                 fn(*a, **kw)
+            except stb_api.ApiError as e:
+                if self.last_ok_ts > t_start:
+                    return          # 期间已经有新的成功结果，这条过期报错直接丢掉
+                self.q.put(("error", self._friendly_error(str(e))))
             except Exception as e:
+                if self.last_ok_ts > t_start:
+                    return
                 self.q.put(("error", "%s: %s" % (type(e).__name__, e)))
                 self.q.put(("log", traceback.format_exc()))
         threading.Thread(target=wrapper, daemon=True).start()
+
+    @staticmethod
+    def _friendly_error(msg):
+        """把 adb 的原始报错翻成人话，日志里不糊一大段命令"""
+        low = msg.lower()
+        if "device offline" in low or "offline" in low:
+            return "设备掉线了（ADB 显示 offline）：确认盒子已开机、IP 没变，再点「检测设备」"
+        if "not found" in low or "no devices" in low or "device '" in low:
+            return "找不到这台设备（ADB 里已没有它）：确认盒子已开机，再点「检测设备」"
+        if "unauthorized" in low:
+            return "盒子还没授权这台电脑调试：在盒子上点「允许 USB 调试」后重试"
+        if "more than one" in low:
+            return "电脑上连着多个 adb 设备：已按 IP 锁定目标，请确认盒子地址填写正确"
+        return msg
+
+    @staticmethod
+    def _serial_alive(serial):
+        """这台设备现在是否真的在线（adb devices 会留着 offline 残影）"""
+        try:
+            r = stb_api.Adb(serial=serial).run(["get-state"], timeout=8)
+            state = ((r["stdout"] or "") + (r["stderr"] or "")).strip().lower()
+        except Exception:
+            return False
+        return state == "device"
 
     def _set_mode(self, val):
         self.mode.set(val)
@@ -1132,41 +1237,61 @@ class App(object):
             try:
                 try:
                     d = stb_api.api_call("devices", {})
-                    for dev in d["devices"]:
-                        if dev.get("state") == "device":
-                            online = dev["serial"]
-                            break
+                    pick = self._pick_lan_device(d.get("devices") or [])
+                    if pick and not self._serial_alive(pick["serial"]):
+                        pick = None
+                    if pick:
+                        online = pick["serial"]
+                        nip, nport = online.rsplit(":", 1)
+                        if nip != ip or nport != port:
+                            self.ip.set(nip)
+                            self.port.set(nport)
+                            save_cfg({"ip": nip, "port": nport})
+                            self.q.put(("log", "检测到在线设备 %s，IP 已更新" % online))
+                        else:
+                            self.q.put(("log", "发现已连接设备：%s" % online))
                 except Exception:
                     pass
 
                 if not online:
+                    target = "%s:%s" % (ip, port)
+                    t_try = time.time()
                     try:
                         stb_api.api_call("connect", {"ip": ip, "port": port})
-                        online = "%s:%s" % (ip, port)
+                        if not self._serial_alive(target):
+                            raise stb_api.ApiError(
+                                "连接后设备仍离线（offline）：盒子可能正在关机，或网络不稳")
+                        online = target
                         self.q.put(("log", "已自动连接 %s" % online))
                     except Exception as e:
+                        if self.last_ok_ts > t_try:
+                            return   # 这期间已经手动连上别的设备，别再复位界面
                         self.q.put(("log", "自动连接失败：%s" % e))
-                        self.q.put(("conn", ("未连接（可点检测设备）", "#AEB3BA")))
+                        self.q.put(("info", {}))
+                        self.q.put(("partitions", []))
+                        self.q.put(("conn", ("未连接", RED)))
+                        self.q.put(("status", "未连接（开机后点检测设备）"))
                         self.q.put(("done", None))
                         return
-                else:
-                    self.q.put(("log", "发现已连接设备：%s" % online))
+                self.adb_serial = online
 
-                info = stb_api.api_call("info", {})
+                info = self._api("info")
                 self.q.put(("info", info))
                 self.q.put(("log", "设备：%s %s ｜ 芯片 %s ｜ Android %s" % (
                     info.get("brand") or "?", info.get("model") or "?",
                     info.get("chip") or "?", info.get("android") or "?")))
                 self.q.put(("conn", ("ADB 已连接", GREEN)))
 
-                parts = stb_api.api_call("partitions", {})["partitions"]
-                self.q.put(("partitions", parts))
-                self.q.put(("log", "已读取 %d 个分区" % len(parts)))
+                res = self._api("partitions")
+                self.q.put(("partitions", res["partitions"]))
+                self.q.put(("log", "已读取 %d 个分区" % len(res["partitions"])))
+                if res.get("note"):
+                    self.q.put(("log", "提示：%s" % res["note"]))
                 self.q.put(("status", "就绪"))
                 self.q.put(("done", None))
             except Exception as e:
                 self.q.put(("log", "自动连接异常：%s" % e))
-                self.q.put(("conn", ("未连接", "#AEB3BA")))
+                self.q.put(("conn", ("未连接", RED)))
                 self.q.put(("done", None))
         self.run_bg(job)
 
@@ -1249,6 +1374,9 @@ class App(object):
             self.q.put(("log", "局域网候选：" + (", ".join(res["candidates"]) or "无")))
             if res["candidates"]:
                 self.ip.set(res["candidates"][0].split(":")[0])
+                self.q.put(("status", "扫描完成，已填入 %s" % res["candidates"][0].split(":")[0]))
+            else:
+                self.q.put(("status", "扫描完成：没有发现开放 5555 的设备"))
             self.q.put(("done", None))
         self.run_bg(job)
 
@@ -1298,18 +1426,48 @@ class App(object):
                 if res.get("note"):
                     self.q.put(("log", res["note"]))
                 self.q.put(("log", "%s 读到 %d 个分区" % (vname, res["count"])))
+                self.q.put(("status", "就绪"))
                 self.q.put(("done", None))
                 return
 
             if mode == "net":
-                self.q.put(("status", "正在连接 %s:%s" % (self.ip.get(), self.port.get())))
-                c = stb_api.api_call("connect", {"ip": self.ip.get(),
-                                                 "port": self.port.get()})
-                self.q.put(("log", "连接成功：%s" % c["message"]))
-                save_cfg({"ip": self.ip.get(), "port": self.port.get()})
+                # 先看 adb 里有没有已经连上的网络设备，有就用它（新 IP 自动填入）
+                pick = None
+                try:
+                    pick = self._pick_lan_device(
+                        stb_api.api_call("devices", {}).get("devices") or [])
+                    if pick and not self._serial_alive(pick["serial"]):
+                        self.q.put(("log", "adb 里的 %s 已离线，先清掉再重连" % pick["serial"]))
+                        try:
+                            stb_api.api_call("disconnect", {"ip": pick["serial"]})
+                        except Exception:
+                            pass
+                        pick = None
+                except Exception:
+                    pick = None
+                if pick:
+                    nip, nport = pick["serial"].rsplit(":", 1)
+                    if nip != self.ip.get().strip() or nport != (self.port.get() or "5555"):
+                        self.ip.set(nip)
+                        self.port.set(nport)
+                        self.q.put(("log", "检测到在线设备 %s，IP 已更新" % pick["serial"]))
+                    self.adb_serial = pick["serial"]
+                    save_cfg({"ip": self.ip.get(), "port": self.port.get()})
+                    self.q.put(("log", "使用已连接设备：%s" % self.adb_serial))
+                else:
+                    self.q.put(("status", "正在连接 %s:%s" % (self.ip.get(), self.port.get())))
+                    c = stb_api.api_call("connect", {"ip": self.ip.get(),
+                                                     "port": self.port.get()})
+                    self.adb_serial = "%s:%s" % (self.ip.get().strip(),
+                                                 self.port.get() or "5555")
+                    if not self._serial_alive(self.adb_serial):
+                        raise stb_api.ApiError(
+                            "连接后设备仍离线（offline）：盒子可能正在关机，或网络不稳")
+                    self.q.put(("log", "连接成功：%s" % c["message"]))
+                    save_cfg({"ip": self.ip.get(), "port": self.port.get()})
                 try:
                     self.q.put(("links", ""))
-                    adb0 = stb_api.Adb(serial="%s:%s" % (self.ip.get(), self.port.get() or "5555"))
+                    adb0 = stb_api.Adb(serial=self.adb_serial)
                     names_k = {"eth": "有线", "wifi": "WiFi", "usb": "USB"}
                     ok = []
                     for l in stb_api.device_links(adb0):
@@ -1323,15 +1481,18 @@ class App(object):
                 except Exception as e:
                     self.q.put(("links", "链路探测失败：%s" % e))
 
-            info = stb_api.api_call("info", {})
+            info = self._api("info")
             self.q.put(("info", info))
             self.q.put(("log", "设备：%s %s ｜ 芯片 %s ｜ Android %s" % (
                 info.get("brand") or "?", info.get("model") or "?",
                 info.get("chip") or "?", info.get("android") or "?")))
             self.q.put(("conn", ("ADB 已连接", GREEN)))
-            parts = stb_api.api_call("partitions", {})["partitions"]
-            self.q.put(("partitions", parts))
-            self.q.put(("log", "扫描到 %d 个分区" % len(parts)))
+            res = self._api("partitions")
+            self.q.put(("partitions", res["partitions"]))
+            self.q.put(("log", "扫描到 %d 个分区" % len(res["partitions"])))
+            if res.get("note"):
+                self.q.put(("log", "提示：%s" % res["note"]))
+            self.q.put(("status", "就绪"))
             self.q.put(("done", None))
         self.run_bg(job)
 
@@ -1342,9 +1503,11 @@ class App(object):
         self._set_busy(True)
 
         def job():
-            parts = stb_api.api_call("partitions", {})["partitions"]
-            self.q.put(("partitions", parts))
-            self.q.put(("log", "刷新完成：%d 个分区" % len(parts)))
+            res = self._api("partitions")
+            self.q.put(("partitions", res["partitions"]))
+            self.q.put(("log", "刷新完成：%d 个分区" % len(res["partitions"])))
+            if res.get("note"):
+                self.q.put(("log", "提示：%s" % res["note"]))
             self.q.put(("done", None))
         self.run_bg(job)
 
@@ -1352,7 +1515,7 @@ class App(object):
         self._set_busy(True)
 
         def job():
-            res = stb_api.api_call("root", {})
+            res = self._api("root")
             self.q.put(("log", "root：%s" % res.get("shell_id")))
             self.q.put(("done", None))
         self.run_bg(job)
@@ -1476,7 +1639,7 @@ class App(object):
                     "gzip": bool(self.use_gzip.get()), "verify": bool(self.verify.get()),
                     "link_mode": LINK_MODE_MAP.get(self.link_mode.get(), "auto"),
                     "quiet": True},
-                    serial="%s:%s" % (self.ip.get().strip(), self.port.get() or "5555"))
+                    serial=self.adb_serial or None)
             for item in res.get("success", []):
                 self.q.put(("log", "✔ %s → %s (%s, md5 %s)" % (
                     item["partition"], item["file"],
@@ -1498,7 +1661,7 @@ class App(object):
         self._set_busy(True)
 
         def job():
-            res = stb_api.api_call("partition-xml", {
+            res = self._api("partition-xml", {
                 "dir": self.out_dir.get(), "backup_dir": self.out_dir.get()})
             self.q.put(("log", "已生成：%s（%d 个分区）" % (res["file"], res["partitions"])))
             self.q.put(("done", None))

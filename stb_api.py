@@ -235,7 +235,8 @@ def device_links(adb):
         if ip:
             links.append({"kind": kind, "ip": ip, "serial": "%s:5555" % ip})
     for s in adb_serials(adb.adb):
-        if ":" not in s:
+        # 其它 adb 设备（模拟器 / 电脑上插的手机）不是这台盒子的链路，不能拿来叠加
+        if ":" not in s and not s.startswith("emulator-"):
             links.append({"kind": "usb", "ip": None, "serial": s})
     return links
 
@@ -340,15 +341,28 @@ def cmd_connect(adb, args):
         ip, port = ip.rsplit(":", 1)
     target = "%s:%s" % (ip, port)
     start = time.time()
-    r = adb.run(["connect", target], timeout=20)
+    # 上一次留下的离线记录会让 connect 一直干等，先把这个串号清掉
+    try:
+        r0 = adb.run(["devices"], timeout=8)
+        for line in (r0["stdout"] or "").splitlines():
+            cols = line.split()
+            if len(cols) >= 2 and cols[0] == target and cols[1] != "device":
+                adb.run(["disconnect", target], timeout=8)
+    except ApiError:
+        pass
+    try:
+        r = adb.run(["connect", target], timeout=20)
+    except ApiError:
+        raise ApiError("连接 %s 超时：盒子是否开机、IP 是否还是 %s、电脑与盒子是否同一网段"
+                       % (target, ip))
     text = (r["stdout"] + r["stderr"]).strip()
     ok = ("connected to" in text) or ("already connected" in text)
     if not ok:
         low = text.lower()
         if "refused" in low:
-            raise ApiError("连接被拒绝，请检查设备ADB是否开启")
-        if "timed out" in low or "unable" in low:
-            raise ApiError("连接超时，请检查IP地址和网络")
+            raise ApiError("连接被拒绝：设备在线但没开 ADB 调试，或端口不是 %s" % port)
+        if "timed out" in low or "unable" in low or "failed" in low:
+            raise ApiError("连接不上 %s：盒子关机 / IP 变了 / 不在同一网段" % target)
         raise ApiError(text or "连接失败")
     return {"ok": True, "target": target, "message": text,
             "elapsed": round(time.time() - start, 2)}
@@ -394,16 +408,44 @@ def cmd_scan_lan(adb, args):
             "count": len(found), "candidates": found}
 
 
+CHIP_MAP = [
+    (r"^(hi\d|higmac|histb|hi3)", "HiSilicon"),
+    (r"^(s905|s912|s922|a311d|amlogic|gxl|g12)", "Amlogic"),
+    (r"^(rk\d|rockchip|rk3)", "Rockchip"),
+    (r"^(sun\d|allwinner)", "Allwinner"),
+    (r"^(msm|sdm|sm\d|qcom|kona|gracelte)", "Qcom"),
+    (r"^(mt\d|mediatek)", "MediaTek"),
+]
+
+
+def _chip_name(hardware, soc, brand):
+    """把 ro.hardware / SoC / 品牌归一成厂商名（HiSilicon / Amlogic / ...）"""
+    for src in (hardware, soc, brand):
+        s = (src or "").strip().lower()
+        if not s:
+            continue
+        for pat, name in CHIP_MAP:
+            if re.match(pat, s):
+                return name
+    base = (hardware or soc or brand or "").strip()
+    return base.title() if base else ""
+
+
 def cmd_info(adb, args):
     """设备信息 + 芯片 + EMMC 容量（对应：设备信息 / 检测芯片 / 获取EMMC大小）"""
     props = ["ro.product.model", "ro.product.brand", "ro.build.version.release",
              "ro.build.version.sdk", "ro.board.platform", "ro.product.board", "ro.hardware"]
-    raw = adb.sh("getprop ro.product.model; getprop ro.product.brand; "
-                 "getprop ro.build.version.release; getprop ro.build.version.sdk; "
-                 "getprop ro.board.platform; getprop ro.product.board; getprop ro.hardware")
-    values = [v.strip() for v in raw.splitlines()]
-    values += [""] * (len(props) - len(values))
-    info = dict(zip(props, values))
+    # 逐项带键输出：老盒子（4.4）里有的属性为空，按行号对齐会把值串位
+    cmd = "; ".join('echo "%s=$(getprop %s)"' % (p, p) for p in props)
+    raw = adb.sh(cmd)
+    info = dict.fromkeys(props, "")
+    for line in raw.splitlines():
+        line = line.strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() in info:
+            info[k.strip()] = v.strip()
 
     out = {
         "ok": True,
@@ -430,7 +472,7 @@ def cmd_info(adb, args):
             break
     out["soc"] = soc
     # 芯片厂商（样品显示 Amlogic）：优先 ro.hardware，其次品牌
-    out["chip"] = (info["ro.hardware"] or info["ro.product.brand"] or soc).title()
+    out["chip"] = _chip_name(info["ro.hardware"], soc, info["ro.product.brand"])
     if not out["platform"]:
         out["platform"] = soc
 
@@ -493,9 +535,11 @@ def _list_by_name(adb):
             line = line.strip()
             if not line or line.lower().startswith("total"):
                 continue
-            m = re.match(r"^[a-z\-]{10}\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\S+\s+(\S+)\s*->\s*(\S+)$", line)
-            if m:
-                items.append((m.group(1), m.group(2)))
+            if "->" in line:
+                # 各种 ls -l 格式都统一按 "->" 切开：左边最后一个词是名字
+                left, right = line.split("->", 1)
+                name = left.split()[-1] if left.split() else ""
+                items.append((name, right.strip()))
             else:
                 cols = line.split()
                 if len(cols) >= 2:
@@ -583,6 +627,21 @@ def collect_partitions(adb):
     for p in parts:
         p["common"] = p["name"] in _cs
 
+    note = ""
+    if not parts:
+        rooted = False
+        try:
+            rooted = "uid=0" in (adb.sh("id") or "")
+        except ApiError:
+            pass
+        if not bydir:
+            note = ("这台设备上没有 /dev/block/by-name 目录（不是机顶盒的分区命名方式），"
+                    "读不到分区属正常，请确认连的是机顶盒而不是手机")
+        elif not rooted:
+            note = "设备未 root，当前是 shell 用户，没有权限读块设备；先点「获取 root」再刷新"
+        else:
+            note = "有 by-name 目录但读不到分区内容，请把日志发到反馈群排查"
+
     bootargs = ""
     try:
         bootargs = adb.sh("cat /proc/cmdline").strip()
@@ -590,7 +649,7 @@ def collect_partitions(adb):
         pass
 
     return {"ok": True, "by_name_dir": bydir, "count": len(parts),
-            "partitions": parts,
+            "partitions": parts, "note": note,
             "total_size": sum(p["size"] or 0 for p in parts),
             "bootargs": bootargs}
 
@@ -1500,6 +1559,15 @@ def _usb(args):
     return usb_direct.auto_backend(bin_dir)
 
 
+FWKIT_HINTS = ("fwkit-cli.exe", "fwkit.exe")
+FWKIT_DIRS = (
+    r"%LOCALAPPDATA%\Programs\fwkit",
+    r"%LOCALAPPDATA%\Programs\FirmwareKit",
+    r"%ProgramFiles%\fwkit",
+    r"%ProgramFiles%\FirmwareKit",
+    r"C:\fwkit",
+    r"D:\fwkit",
+)
 def cmd_usb_scan(adb, args):
     """USB 直连：扫描设备（自动识别芯片厂商）"""
     u = _usb(args)
