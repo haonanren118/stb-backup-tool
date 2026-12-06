@@ -52,6 +52,18 @@ REFRESH_BLUE = "#3D8BFD"  # 刷新
 ORANGE = "#F08C00"        # 计时
 RED = "#E0483C"           # 失败
 
+# 链路选择：界面显示中文，传给 stb_api 的是右边的值
+LINK_MODES = ["自动（推荐）", "仅有线", "仅 WiFi", "仅 USB 调试", "叠加全部"]
+LINK_MODE_MAP = {
+    "自动（推荐）": "auto",
+    "仅有线": "eth",
+    "仅 WiFi": "wifi",
+    "仅 USB 调试": "usb",
+    "叠加全部": "dual",
+}
+# 配置里存的是界面文案，兼容早期存成代号的情况
+LINK_MODE_TEXT = {v: k for k, v in LINK_MODE_MAP.items()}
+
 # ---------------------------------------------------------------- 字体
 UI = "Microsoft YaHei UI"
 FONT_S = (UI, 9)
@@ -570,6 +582,8 @@ class App(object):
         self.backup_mode = tk.StringVar(value=cfg.get("mode") or "stream")
         self.use_gzip = tk.BooleanVar(value=bool(cfg.get("gzip", True)))
         self.verify = tk.BooleanVar(value=bool(cfg.get("verify", True)))
+        self.link_mode = tk.StringVar(value=LINK_MODE_TEXT.get(cfg.get("link_mode"),
+                                                              cfg.get("link_mode") or "自动（推荐）"))
         self.status = tk.StringVar(value="就绪")
         self.part_title = tk.StringVar(value="分区列表")
         # 底部进度条状态
@@ -718,6 +732,14 @@ class App(object):
         self.btn_root = RoundedButton(r2, "获取 root", kind="outline", height=36,
                                       width=112, surface=WHITE, command=self.on_root)
         self.btn_root.pack(side="left", padx=8)
+        tk.Label(r2, text="链路", bg=WHITE, fg=TEXT, font=FONT).pack(side="left", padx=(10, 0))
+        self.cb_link = ttk.Combobox(r2, textvariable=self.link_mode, state="readonly",
+                                    width=12, font=FONT_S,
+                                    values=LINK_MODES)
+        self.cb_link.pack(side="left", padx=(8, 0), ipady=1)
+        self.cb_link.bind("<<ComboboxSelected>>", lambda e: self._log_links())
+        self.lbl_links = tk.Label(r2, text="", bg=WHITE, fg="#9AA0A6", font=FONT_S)
+        self.lbl_links.pack(side="left", padx=(10, 0))
 
         # ---------------- 设备信息（标签灰 + 数值蓝）
         info = self._group("设备信息")
@@ -825,6 +847,26 @@ class App(object):
     def _set_conn(self, text, color):
         self.lbl_conn.configure(text="● " + text, fg=color)
 
+    def _log_links(self):
+        """探测这台盒子现在能用哪几条链路（有线 / WiFi / USB），供叠加选择参考"""
+        ip = self.ip.get().strip()
+        port = self.port.get() or "5555"
+        self.lbl_links.configure(text="正在探测链路")
+
+        def job():
+            try:
+                adb = stb_api.Adb(serial="%s:%s" % (ip, port))
+                names = {"eth": "有线", "wifi": "WiFi", "usb": "USB"}
+                ok = []
+                for l in stb_api.device_links(adb):
+                    if stb_api.link_ready(adb.adb, l["serial"]):
+                        ok.append("%s %s" % (names.get(l["kind"], l["kind"]),
+                                             l["ip"] or l["serial"]))
+                self.q.put(("links", "、".join(ok) if ok else "只有当前连接"))
+            except Exception as e:
+                self.q.put(("links", "探测失败：%s" % e))
+        self.run_bg(job)
+
     def _pump(self):
         try:
             while True:
@@ -843,6 +885,8 @@ class App(object):
                     self._fill_partitions(payload)
                 elif kind == "prog":
                     self._on_prog(payload)
+                elif kind == "links":
+                    self.lbl_links.configure(text=payload or "")
                 elif kind == "failn":
                     self.fail_n = int(payload or 0)
                 elif kind == "warn":
@@ -1263,6 +1307,21 @@ class App(object):
                                                  "port": self.port.get()})
                 self.q.put(("log", "连接成功：%s" % c["message"]))
                 save_cfg({"ip": self.ip.get(), "port": self.port.get()})
+                try:
+                    self.q.put(("links", ""))
+                    adb0 = stb_api.Adb(serial="%s:%s" % (self.ip.get(), self.port.get() or "5555"))
+                    names_k = {"eth": "有线", "wifi": "WiFi", "usb": "USB"}
+                    ok = []
+                    for l in stb_api.device_links(adb0):
+                        if stb_api.link_ready(adb0.adb, l["serial"]):
+                            ok.append("%s %s" % (names_k.get(l["kind"], l["kind"]),
+                                                 l["ip"] or l["serial"]))
+                    self.q.put(("links", "、".join(ok) if ok else "只有当前连接"))
+                    if len(ok) > 1:
+                        self.q.put(("log", "可用链路 %d 条：%s（选「叠加全部」可同时用）"
+                                    % (len(ok), "、".join(ok))))
+                except Exception as e:
+                    self.q.put(("links", "链路探测失败：%s" % e))
 
             info = stb_api.api_call("info", {})
             self.q.put(("info", info))
@@ -1401,7 +1460,7 @@ class App(object):
         mode = self.mode.get()
         save_cfg({"ip": self.ip.get(), "port": self.port.get(), "out": out,
                   "mode": self.backup_mode.get(), "gzip": bool(self.use_gzip.get()),
-                  "verify": bool(self.verify.get())})
+                  "verify": bool(self.verify.get()), "link_mode": self.link_mode.get()})
 
         def job():
             if mode == "direct":
@@ -1415,7 +1474,9 @@ class App(object):
                 res = stb_api.api_call("backup", {
                     "partitions": names, "out": out, "mode": self.backup_mode.get(),
                     "gzip": bool(self.use_gzip.get()), "verify": bool(self.verify.get()),
-                    "quiet": True})
+                    "link_mode": LINK_MODE_MAP.get(self.link_mode.get(), "auto"),
+                    "quiet": True},
+                    serial="%s:%s" % (self.ip.get().strip(), self.port.get() or "5555"))
             for item in res.get("success", []):
                 self.q.put(("log", "✔ %s → %s (%s, md5 %s)" % (
                     item["partition"], item["file"],

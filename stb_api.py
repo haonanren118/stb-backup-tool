@@ -118,6 +118,91 @@ def log_progress(msg, quiet=False):
         sys.stderr.flush()
 
 
+# --------------------------------------------------------------------------
+# 多链路：有线 / WiFi / USB 三条 ADB 通道可以同时跑，带宽叠加
+# --------------------------------------------------------------------------
+def adb_serials(adb_path=None):
+    """adb devices 里状态为 device 的串号"""
+    exe = find_adb(adb_path)
+    try:
+        p = subprocess.run([exe, "devices"], capture_output=True, text=True, **hidden_kw())
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in (p.stdout or "").splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 2 and cols[1] == "device":
+            out.append(cols[0])
+    return out
+
+
+def link_ready(adb_path, serial, timeout=15):
+    """这条链路现在能不能用（连得上且状态是 device）"""
+    exe = find_adb(adb_path)
+    if ":" in serial:
+        try:
+            subprocess.run([exe, "connect", serial], capture_output=True,
+                           text=True, timeout=timeout, **hidden_kw())
+        except Exception:
+            pass
+    try:
+        p = subprocess.run([exe, "-s", serial, "get-state"], capture_output=True,
+                           text=True, timeout=timeout, **hidden_kw())
+    except Exception:
+        return False
+    return "device" in (p.stdout or "")
+
+
+def device_links(adb):
+    """探测这台盒子可用的 ADB 链路：[{kind: eth/wifi/usb, ip, serial}]"""
+    ips = {}
+    for iface, kind in (("eth0", "eth"), ("wlan0", "wifi")):
+        try:
+            out = adb.sh("ip -4 addr show %s 2>/dev/null | grep inet" % iface, timeout=15)
+        except ApiError:
+            out = ""
+        m = re.search(r"inet ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", out or "")
+        if m:
+            ips[kind] = m.group(1)
+    links = []
+    for kind in ("eth", "wifi"):
+        ip = ips.get(kind)
+        if ip:
+            links.append({"kind": kind, "ip": ip, "serial": "%s:5555" % ip})
+    for s in adb_serials(adb.adb):
+        if ":" not in s:
+            links.append({"kind": "usb", "ip": None, "serial": s})
+    return links
+
+
+def resolve_links(adb, link_mode="auto", explicit=None):
+    """按界面选择解析出这次要用的链路：auto/dual 用全部可用，eth/wifi/usb 只用其一"""
+    if explicit:
+        if isinstance(explicit, str):
+            explicit = [x.strip() for x in explicit.split(",") if x.strip()]
+        return list(dict.fromkeys(explicit))
+    mode = (link_mode or "auto").lower()
+    if mode == "single":
+        return [adb.serial] if adb.serial else []
+    try:
+        found = device_links(adb)
+    except Exception:
+        found = []
+    if mode in ("eth", "wifi", "usb"):
+        found = [l for l in found if l["kind"] == mode]
+    links = []
+    for l in found:
+        s = l["serial"]
+        if s in links:
+            continue
+        if link_ready(adb.adb, s):
+            links.append(s)
+    if mode in ("auto", "dual"):
+        head = [adb.serial] if adb.serial else []
+        return list(dict.fromkeys(head + links)) or ([adb.serial] if adb.serial else [])
+    return links or ([adb.serial] if adb.serial else [])
+
+
 # 进度回调：GUI 用它画底部进度条，命令行与 MCP 不设置就完全没影响
 _BYTES_HOOK = None
 
@@ -498,6 +583,122 @@ def _dev_free_bytes(adb, path="/data"):
     return None
 
 
+def _pull_direct(adb, dev, size, local_raw, name, quiet):
+    """直接 adb pull 块设备：不写设备存储，能跑满链路（实测 100M 网口 10.3MB/s）"""
+    if not hasattr(adb, "base"):
+        raise ApiError("当前通道不支持 adb pull")
+    if os.path.exists(local_raw):
+        try:
+            os.remove(local_raw)
+        except Exception:
+            pass
+    proc = subprocess.Popen(adb.base() + ["pull", dev, local_raw],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            **hidden_kw())
+    last = 0
+    while proc.poll() is None:
+        time.sleep(0.3)
+        try:
+            got = os.path.getsize(local_raw)
+        except OSError:
+            got = 0
+        now = time.time()
+        if got and now - last > 0.3:
+            last = now
+            _emit_bytes(name, min(got, size) if size else got, size)
+    msg = (proc.stdout.read() or b"").decode("utf-8", "replace").strip()
+    got = os.path.getsize(local_raw) if os.path.exists(local_raw) else 0
+    if proc.returncode != 0 or not got:
+        raise ApiError(msg.splitlines()[-1] if msg else "没有取到数据")
+    _emit_bytes(name, got, size)
+    return got
+
+
+def _raw_to_sink(raw, sink, hasher, head_box, size, name, quiet):
+    """把 pull 下来的原始镜像读入 sink（顺便算 MD5、取前 64 字节做防呆）"""
+    total = 0
+    t0 = time.time()
+    last = 0
+    with open(raw, "rb") as f:
+        while True:
+            buf = f.read(4 << 20)
+            if not buf:
+                break
+            if size and total + len(buf) > size:
+                buf = buf[:size - total]
+            if not buf:
+                break
+            sink.write(buf)
+            hasher.update(buf)
+            total += len(buf)
+            if not head_box[0]:
+                head_box[0] = buf[:64]
+            now = time.time()
+            if now - last > 0.3:
+                last = now
+                _emit_bytes(name, total, size)
+                log_progress("%s 写入 %s / %s  %s/s" % (
+                    name, human(total), human(size), human(total / max(now - t0, 0.001)) + "B"),
+                    quiet)
+    _emit_bytes(name, total, size)
+    return total
+
+
+def _pull_range(adb, dev, start, length, local_path, name, quiet, state=None):
+    """读设备上 [start, start+length) 这一段到本地文件（分片 dd + pull），
+    供多链路分段并发：每条链路只负责一段，段内顺序拉，段间并行。"""
+    if not hasattr(adb, "base"):
+        raise ApiError("当前通道不支持 adb pull")
+    bs = 4 << 20
+    free = _dev_free_bytes(adb)
+    per = max(1, _PULL_SLICE // bs)
+    if free:
+        per = max(1, min(per, int(free * 0.4) // bs))
+    total = 0
+    tmp_local = local_path + ".slice"
+    dev_tmp = "%s/.stb_r_%s_%d.img" % (_DEV_TMP, name, start)
+    with open(local_path, "wb") as f:
+        while total < length:
+            cnt = min(per, (length - total + bs - 1) // bs)
+            try:
+                adb.sh("dd if=%s of=%s bs=%d skip=%d count=%d 2>/dev/null"
+                       % (dev, dev_tmp, bs, (start + total) // bs, cnt), timeout=3600)
+                if os.path.exists(tmp_local):
+                    try:
+                        os.remove(tmp_local)
+                    except Exception:
+                        pass
+                p = subprocess.run(adb.base() + ["pull", dev_tmp, tmp_local],
+                                   capture_output=True, text=True, **hidden_kw())
+                got = os.path.getsize(tmp_local) if os.path.exists(tmp_local) else 0
+                if not got:
+                    msg = (p.stderr or p.stdout or "").strip()
+                    raise ApiError(msg.splitlines()[-1] if msg else "没有取到数据")
+                with open(tmp_local, "rb") as src:
+                    while True:
+                        buf = src.read(4 << 20)
+                        if not buf:
+                            break
+                        take = buf[:length - total]
+                        if not take:
+                            break
+                        f.write(take)
+                        total += len(take)
+                        if state is not None:
+                            state["total"] = state.get("total", 0) + len(take)
+            finally:
+                try:
+                    adb.shell("rm -f %s" % dev_tmp, timeout=120)
+                except Exception:
+                    pass
+            if os.path.exists(tmp_local):
+                try:
+                    os.remove(tmp_local)
+                except Exception:
+                    pass
+    return total
+
+
 def _pull_partition(adb, dev, size, sink, hasher, head_box, name, local_tmp,
                     quiet, state):
     """设备端 dd 分片到临时目录，再 adb pull 回来写进 sink。
@@ -653,8 +854,71 @@ def _stream_exec_out(adb, dev, size, sink, hasher, head_box, name, bs, quiet):
     return done
 
 
+def _backup_by_ranges(adb, peers, dev, size, sink, hasher, head_box, name,
+                      tmp_path, quiet):
+    """多条链路各拉一段，拉完按顺序合并进 sink；返回合并后的字节数"""
+    adbs = [adb] + list(peers)
+    n = len(adbs)
+    bs = 4 << 20
+    per = (size // n) // bs * bs
+    if per <= 0:
+        raise ApiError("分区太小不适合分段")
+    ranges = []
+    pos = 0
+    for i in range(n):
+        length = per if i < n - 1 else size - pos
+        ranges.append((pos, length))
+        pos += length
+    locals_ = ["%s.r%d" % (tmp_path, i) for i in range(n)]
+    state = {"total": 0}
+    errors = []
+    stop = threading.Event()
+
+    def worker(i):
+        try:
+            _pull_range(adbs[i], dev, ranges[i][0], ranges[i][1], locals_[i],
+                        name, quiet, state)
+        except Exception as e:
+            errors.append("链路%d：%s" % (i + 1, e))
+
+    def monitor():
+        while not stop.wait(0.3):
+            _emit_bytes(name, min(state["total"], size), size)
+
+    ths = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    mon = threading.Thread(target=monitor, daemon=True)
+    mon.start()
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    stop.set()
+    if errors:
+        for p in locals_:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        raise ApiError("；".join(errors))
+    done = 0
+    try:
+        for p in locals_:
+            if done >= size:
+                break
+            done += _raw_to_sink(p, sink, hasher, head_box, size - done, name, quiet)
+    finally:
+        for p in locals_:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+    return done
+
+
 def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
-               chunk_mb=4, resume=True, quiet=False):
+               chunk_mb=4, resume=True, quiet=False, extra_adbs=None):
     """单分区备份。mode: stream(快速流式) / stable(分块+断点续传)"""
     dev, size = _resolve_partition(adb, name)
     ext = ".img.gz" if use_gzip else ".img"
@@ -712,14 +976,64 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                 if got < chunk_mb * 1024 * 1024:
                     break
         else:
-            # 快速流式：优先「设备端 dd + adb pull」快传通道，失败再退回 exec-out
+            # 快速流式，按速度从高到低依次尝试：
+            # 1) 直接 adb pull 块设备（最快、不占设备空间）
+            # 2) 设备端 dd 分片 + adb pull（老固件不让直拉时用，占用有上限）
+            # 3) exec-out 管道（兜底，单流约 4MB/s）
             head_box = [b""]
-            state = {"total": 0}
-            if not size:
-                # 分区大小未知时不能分片，直接用直连流式（读到 EOF 为止）
-                done = _stream_exec_out(adb, dev, size, sink, hasher, head_box,
-                                        name, bs, quiet)
-            else:
+            done = None
+            raw_path = tmp_path + ".raw"
+
+            def _reset_sink():
+                nonlocal sink, hasher
+                try:
+                    sink.close()
+                except Exception:
+                    pass
+                for p in (tmp_path, raw_path):
+                    try:
+                        if os.path.exists(p):
+                            os.remove(p)
+                    except Exception:
+                        pass
+                sink = _open_sink(tmp_path, use_gzip)
+                hasher = hashlib.md5()
+                head_box[0] = b""
+
+            if size:
+                try:
+                    free_disk = shutil.disk_usage(out_dir).free
+                except Exception:
+                    free_disk = 0
+                # 多链路 + 大分区：每条链路拉一段，段间并行，段内顺序
+                peers = [a for a in (extra_adbs or []) if a is not adb]
+                if peers and size >= (256 << 20) and free_disk > size * (2 if use_gzip else 1) + (64 << 20):
+                    try:
+                        done = _backup_by_ranges(adb, peers, dev, size, sink, hasher,
+                                                 head_box, name, tmp_path, quiet)
+                    except ApiError as e:
+                        log_progress("%s 多链路分段失败（%s），改走单链路" % (name, e), quiet)
+                        _reset_sink()
+                        done = None
+                if done is None and free_disk > size * (2 if use_gzip else 1) + (64 << 20):
+                    try:
+                        got = _pull_direct(adb, dev, size, raw_path, name, quiet)
+                        if got + 4096 < size:
+                            raise ApiError("直拉只得到 %s，应为 %s" % (human(got), human(size)))
+                        done = _raw_to_sink(raw_path, sink, hasher, head_box, size, name, quiet)
+                    except ApiError as e:
+                        log_progress("%s 直拉不可用（%s），改用分片通道" % (name, e), quiet)
+                        _reset_sink()
+                        done = None
+                    finally:
+                        try:
+                            if os.path.exists(raw_path):
+                                os.remove(raw_path)
+                        except Exception:
+                            pass
+
+            if done is None and size:
+                state = {"total": 0}
                 try:
                     _pull_partition(adb, dev, size, sink, hasher, head_box, name,
                                     tmp_path + ".slice", quiet, state)
@@ -727,22 +1041,14 @@ def backup_one(adb, name, out_dir, mode="stream", use_gzip=True,
                 except ApiError as e:
                     if state["total"]:
                         raise
-                    log_progress("%s 快传通道不可用（%s），改用直连流式" % (name, e), quiet)
-                    try:
-                        sink.close()
-                    except Exception:
-                        pass
-                    for p in (tmp_path, tmp_path + ".slice"):
-                        try:
-                            if os.path.exists(p):
-                                os.remove(p)
-                        except Exception:
-                            pass
-                    sink = _open_sink(tmp_path, use_gzip)
-                    hasher = hashlib.md5()
-                    head_box[0] = b""
+                    log_progress("%s 分片通道也不可用（%s），改用直连流式" % (name, e), quiet)
+                    _reset_sink()
                     done = _stream_exec_out(adb, dev, size, sink, hasher, head_box,
                                             name, bs, quiet)
+            elif done is None:
+                # 大小未知：只能读到 EOF
+                done = _stream_exec_out(adb, dev, size, sink, hasher, head_box,
+                                        name, bs, quiet)
             head = head_box[0]
     finally:
         try:
@@ -823,35 +1129,68 @@ def cmd_backup(adb, args):
 
     results, failed = [], []
     t0 = time.time()
-    workers = int(args.get("workers") or 4)
+    # 每条链路默认一条流：100M 网口/单条 adb 通道本来就被单流跑满，再并发反而互相抢
+    workers = int(args.get("workers") or 1)
+    link_mode = args.get("link_mode") or "auto"
 
-    # exec-out / 单条 adb 管道有速度上限（约 4MB/s），多分区并发能接近线性提速，
-    # 所以流式模式默认也走线程池（每个备份线程各自起 adb 进程，互不影响）
-    if (mode in ("parallel", "stream")) and len(names) > 1 and workers > 1:
-        from concurrent.futures import ThreadPoolExecutor
-        # 大分区先开工：否则最后只剩一个 GB 级分区单跑，尾巴很长
-        order = list(names)
+    adbs = []
+    if mode != "stable":
         try:
-            szmap = {p["name"]: (p.get("size") or 0)
-                     for p in collect_partitions(adb)["partitions"]}
-            order.sort(key=lambda n: szmap.get(n, 0), reverse=True)
+            links = resolve_links(adb, link_mode, args.get("links"))
         except Exception:
-            pass
-        with ThreadPoolExecutor(max_workers=min(workers, len(names))) as pool:
-            futs = {pool.submit(backup_one, adb, n, out_dir, "stream", use_gzip,
-                                chunk_mb, resume, quiet): n for n in order}
-            for fut, n in futs.items():
-                try:
-                    results.append(fut.result())
-                except Exception as e:
-                    failed.append({"partition": n, "error": str(e)})
-    else:
-        for n in names:
+            links = []
+        for s in links:
             try:
-                results.append(backup_one(adb, n, out_dir, mode, use_gzip,
-                                          chunk_mb, resume, quiet))
-            except Exception as e:
-                failed.append({"partition": n, "error": str(e)})
+                adbs.append(Adb(adb.adb, serial=s))
+            except Exception:
+                pass
+    if not adbs:
+        adbs = [adb]
+
+    szmap = {}
+    try:
+        szmap = {p["name"]: (p.get("size") or 0)
+                 for p in collect_partitions(adbs[0])["partitions"]}
+    except Exception:
+        szmap = {}
+
+    def _do(a, n):
+        try:
+            results.append(backup_one(a, n, out_dir, mode if mode != "parallel" else "stream",
+                                      use_gzip, chunk_mb, resume, quiet,
+                                      extra_adbs=adbs if len(adbs) > 1 else None))
+        except Exception as e:
+            failed.append({"partition": n, "error": str(e)})
+
+    if mode == "stable" or len(adbs) == 1:
+        # 单链路：大分区先开工，速度够时单条流就够；workers 留作手动加大并发
+        order = sorted(names, key=lambda n: szmap.get(n, 0), reverse=True)
+        if len(order) > 1 and workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(workers, len(order))) as pool:
+                list(pool.map(lambda n: _do(adbs[0], n), order))
+        else:
+            for n in order:
+                _do(adbs[0], n)
+    else:
+        # 多链路：按大小从大到小，贪心分配给当前负载最小的链路，各链路并行跑
+        buckets = [[] for _ in adbs]
+        load = [0] * len(adbs)
+        for n in sorted(names, key=lambda x: szmap.get(x, 0), reverse=True):
+            i = load.index(min(load))
+            buckets[i].append(n)
+            load[i] += max(1, szmap.get(n, 0))
+
+        def run_link(i):
+            for n in buckets[i]:
+                _do(adbs[i], n)
+
+        ths = [threading.Thread(target=run_link, args=(i,))
+               for i in range(len(adbs)) if buckets[i]]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
 
     results.sort(key=lambda r: r["partition"])
     # 备份后回读设备端 MD5 做校验（对应原工具的「校验MD5」）
