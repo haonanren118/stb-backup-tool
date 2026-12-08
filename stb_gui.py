@@ -2837,7 +2837,8 @@ class TermWindow(object):
             return
         self.alive = True
         self._state("已连接（ADB）", GREEN)
-        self._append("[adb shell 已连接：%s]\n回车发送命令，cd 等状态会保留。\n"
+        self._append("[adb shell 已连接：%s]\n命令在下方输入框输入、回车发送；"
+                     "也可以直接点这块黑底打字，Ctrl+C 可复制。\n"
                      % (self.app.adb_serial or "默认设备"))
         threading.Thread(target=self._read_adb, daemon=True).start()
         try:
@@ -2975,7 +2976,13 @@ class TermWindow(object):
         return ch.encode("utf-8", "replace")
 
     def on_key(self, e):
-        """输出区按键：串口模式即时下发，其他模式一律吞掉，防止改动显示内容"""
+        """输出区按键
+
+        串口模式：按键即时下发，等同真终端。
+        ADB 模式：输出区本身只读（防止误改回显），但直接在这块黑底上打字要能用 ——
+        字符落到下方输入框、回车即发送；Ctrl 组合放行给 Text 处理，
+        否则 Ctrl+C 复制日志会被这里吞掉。
+        """
         if self.mode == "serial" and self.ser is not None and self.alive:
             data = self._key_bytes(e)
             if data:
@@ -2983,6 +2990,23 @@ class TermWindow(object):
                     self.ser.write(data)
                 except Exception:
                     pass
+            return "break"
+        if self.mode != "adb":
+            return "break"
+        if e.state & 0x0004:                     # Ctrl 组合：交给 Text（复制/全选）
+            return ""
+        ks = e.keysym
+        if ks == "Return":
+            self.send()
+            return "break"
+        try:
+            self.entry.focus_set()               # 焦点转到输入框，后续按键走正常输入
+            if ks == "BackSpace":
+                self.entry.delete(len(self.entry.get()) - 1, "end")
+            elif e.char and e.char >= " ":
+                self.entry.insert("end", e.char)
+        except tk.TclError:
+            pass
         return "break"
 
     # ---------------------------------------------------------- 日志
