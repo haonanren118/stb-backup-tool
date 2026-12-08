@@ -2694,9 +2694,15 @@ class TermWindow(object):
         self.out.mark_gravity("input_start", "left")
         self._expect = None       # 刚发出去的命令，用来吞掉设备端那一遍回显
         self._echo_buf = ""
+        self._hist = []           # 命令历史（只在本次窗口内，上行/下行翻）
+        self._hist_idx = None     # None = 正在编辑新行
+        self._hist_draft = ""     # 翻历史前没发出去的那半行，翻回来要还原
+        self._tab_seq = 0         # Tab 补全的异步往返序号，用来丢弃过期结果
+        self._ls_cache = {}       # 目录名 -> 条目（带 / 的是目录），Tab 不重复问设备
         self.out.bind("<KeyPress>", self.on_key)
         self.out.bind("<<Paste>>", self.on_paste)
         self.out.bind("<<Cut>>", lambda e: "break")
+        self.out.bind("<Button-3>", self._popup_menu)     # 右键：复制/粘贴/全选/清屏
 
         win.bind("<Escape>", lambda e: self.on_close())
         self.refresh_ports()
@@ -2832,8 +2838,8 @@ class TermWindow(object):
             return
         self.alive = True
         self._state("已连接（ADB）", GREEN)
-        self._append("[adb shell 已连接：%s]\n直接在下面黑底里打字，回车发送；"
-                     "Ctrl+C 复制、Ctrl+V 粘贴。\n"
+        self._append("[adb shell 已连接：%s]\n直接在黑底里打字、回车发送；"
+                     "↑↓ 历史、Tab 补全路径、Ctrl+C 中断、Ctrl+L 清屏。\n"
                      % (self.app.adb_serial or "默认设备"))
         threading.Thread(target=self._read_adb, daemon=True).start()
         try:
@@ -2974,6 +2980,11 @@ class TermWindow(object):
             self.out.see("end")
         except tk.TclError:
             return "break"
+        if line.strip() and (not self._hist or self._hist[-1] != line):
+            self._hist.append(line)
+            del self._hist[:-200]            # 只留最近 200 条，免得越跑越吃内存
+        self._hist_idx = None
+        self._hist_draft = ""
         try:
             if self.proc is None or self.proc.poll() is not None:
                 self._append("[会话不在了，自动重连]\n")
@@ -3013,7 +3024,7 @@ class TermWindow(object):
         return ch.encode("utf-8", "replace")
 
     def on_paste(self, _event=None):
-        """粘贴只允许落在输入区末尾，历史区动不了"""
+        """粘贴只落在输入区（光标处）；光标在历史区就贴到行尾"""
         if self.mode != "adb":
             return "break"
         try:
@@ -3021,19 +3032,50 @@ class TermWindow(object):
         except tk.TclError:
             return "break"
         try:
-            self.out.insert("end-1c", text.replace("\r\n", "\n"))
-            self.out.mark_set("insert", "end-1c")
+            if self.out.compare("insert", "<", "input_start"):
+                self.out.mark_set("insert", "end-1c")
+            self.out.insert("insert", text.replace("\r\n", "\n"))
             self.out.see("end")
         except tk.TclError:
             pass
         return "break"
+
+    def _popup_menu(self, e):
+        """右键菜单：不想记快捷键的人也能复制粘贴"""
+        try:
+            m = tk.Menu(self.out, tearoff=0)
+            m.add_command(label="复制", command=self.copy_sel)
+            m.add_command(label="粘贴", command=self.on_paste)
+            m.add_separator()
+            m.add_command(label="全选", command=lambda: self.out.tag_add(
+                "sel", "1.0", "end-1c"))
+            m.add_command(label="清屏", command=self.clear)
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                m.grab_release()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def copy_sel(self):
+        """复制选中内容（Ctrl+C 有选中时走 Text 自己的实现，这里给菜单用）"""
+        try:
+            txt = self.out.get("sel.first", "sel.last")
+        except tk.TclError:
+            return
+        try:
+            self.out.clipboard_clear()
+            self.out.clipboard_append(txt)
+        except tk.TclError:
+            pass
 
     def on_key(self, e):
         """终端按键
 
         串口模式：按键即时下发，等同真终端（回显由设备端给）。
         ADB 模式：在末尾直接编辑——只能改 input_start 之后的输入，前面的输出动不得；
-                 回车把这一行发出去；Ctrl 组合放行给 Text（复制/粘贴）。
+                 回车发送、↑↓ 翻历史、Tab 补全路径、Ctrl+C 中断、Ctrl+L 清屏。
         """
         if self.mode == "serial" and self.ser is not None and self.alive:
             data = self._key_bytes(e)
@@ -3045,38 +3087,265 @@ class TermWindow(object):
             return "break"
         if self.mode != "adb":
             return "break"
-        if e.state & 0x0004:                     # Ctrl 组合：交给 Text
-            return ""
+        if e.state & 0x0004:                     # Ctrl 组合
+            return self._on_ctrl(e)
         ks = e.keysym
         try:
             if ks == "Return":
                 self.send()
                 return "break"
-            if ks in ("Up", "Down", "Home", "Prior", "Next", "Right", "End"):
+            if ks == "Tab":
+                return self.tab_complete()
+            if ks == "Up":
+                self._hist_move(-1)
+                return "break"
+            if ks == "Down":
+                self._hist_move(1)
+                return "break"
+            if ks == "Home":
+                self.out.mark_set("insert", "input_start")
+                return "break"
+            if ks == "End":
                 self.out.mark_set("insert", "end-1c")
+                return "break"
+            if ks in ("Prior", "Next"):          # 翻页只滚视图，不动输入
+                self.out.yview_scroll(-1 if ks == "Prior" else 1, "pages")
                 return "break"
             # 光标不许落进历史区
             if self.out.compare("insert", "<", "input_start"):
-                if ks == "BackSpace":
+                if ks in ("BackSpace", "Delete", "Left"):
                     return "break"
                 self.out.mark_set("insert", "end-1c")
-            if ks == "BackSpace":
-                if self.out.compare("insert", "<=", "input_start"):
+            if ks in ("BackSpace", "Delete"):
+                if ks == "BackSpace" and self.out.compare("insert", "<=",
+                                                         "input_start"):
                     return "break"
-                return None                      # 交给 Text 删一个字符
-            if ks == "Delete":
-                return None
+                return None                      # 交给 Text 删字符
             if ks == "Left":
                 if self.out.compare("insert", "<=", "input_start"):
                     return "break"
                 return None
+            if ks == "Right":
+                if self.out.compare("insert", "<", "end-1c"):
+                    return None
+                return "break"
             if e.char and e.char >= " ":
-                self.out.insert("end-1c", e.char)
-                self.out.mark_set("insert", "end-1c")
+                self.out.insert("insert", e.char)
                 self.out.see("end")
             return "break"
         except tk.TclError:
             return "break"
+
+    def _on_ctrl(self, e):
+        """Ctrl 组合：先处理终端语义，剩下的（Ctrl+V 粘贴等）交回 Text"""
+        ks = (e.keysym or "").lower()
+        try:
+            if ks == "c":
+                # 有选中文字按「复制」理解，没有就当终端中断——
+                # ping / logcat 这类只能靠 ^C 停，否则只能关窗口
+                if self.out.tag_ranges("sel"):
+                    return ""
+                return self._interrupt()
+            if ks == "l":
+                line = self.out.get("input_start", "end-1c")
+                self.clear()
+                self._set_input(line)            # bash 的 ^L 也保留当前输入
+                return "break"
+            if ks == "a":
+                self.out.mark_set("insert", "input_start")
+                return "break"
+            if ks == "e":
+                self.out.mark_set("insert", "end-1c")
+                return "break"
+            if ks == "u":
+                self._set_input("")
+                return "break"
+            if ks == "w":
+                return self._kill_word()
+            if ks == "k":
+                if self.out.compare("insert", ">=", "input_start"):
+                    self.out.delete("insert", "end-1c")
+                return "break"
+        except tk.TclError:
+            return "break"
+        return ""
+
+    def _interrupt(self):
+        """把 ^C 送进设备端中断正在跑的命令，并清掉本地这半行（等同 bash 行为）"""
+        self._expect = None
+        self._echo_buf = ""
+        self._set_input("")
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.stdin.write(b"\x03")
+                self.proc.stdin.flush()
+            elif self.ser is not None and self.alive:
+                self.ser.write(b"\x03")
+        except Exception:
+            pass
+        return "break"
+
+    def _set_input(self, text):
+        """整行替换输入区（历史翻页、清行都走这里）"""
+        try:
+            self.out.delete("input_start", "end-1c")
+            if text:
+                self.out.insert("input_start", text)
+            self.out.mark_set("insert", "end-1c")
+            self.out.see("end")
+        except tk.TclError:
+            pass
+
+    def _hist_move(self, step):
+        """↑ / ↓ 翻历史；翻回最新处还原没发出去的那半行"""
+        if not self._hist:
+            return
+        try:
+            if self._hist_idx is None:
+                if step > 0:
+                    return
+                self._hist_draft = self.out.get("input_start", "end-1c")
+                self._hist_idx = len(self._hist) - 1
+            else:
+                n = self._hist_idx + step
+                if n < 0:
+                    self._hist_idx = 0
+                elif n >= len(self._hist):
+                    self._hist_idx = None
+                    self._set_input(self._hist_draft)
+                    return
+                else:
+                    self._hist_idx = n
+            self._set_input(self._hist[self._hist_idx])
+        except tk.TclError:
+            pass
+
+    def _kill_word(self):
+        """Ctrl+W：删光标前一个词"""
+        try:
+            if self.out.compare("insert", "<=", "input_start"):
+                return "break"
+            pos = self.out.index("insert")
+            head = self.out.get("input_start", pos)
+            cut = len(head.rstrip())
+            if cut == 0:                          # 光标前全是空格，就退到行首
+                self.out.delete("input_start", pos)
+                return "break"
+            i = cut
+            while i > 0 and not head[i - 1].isspace():
+                i -= 1
+            start = "%s + %dc" % (self.out.index("input_start"), i)
+            self.out.delete(start, pos)
+            self.out.mark_set("insert", start)
+        except tk.TclError:
+            pass
+        return "break"
+
+    # ---------------------------------------------------------- Tab 补全
+    def tab_complete(self):
+        """补全光标前那个词：有 / 就按路径补，没有就在当前目录里补。
+
+        设备端 4.4 的 ls 不认 -1 / -p（实测 `ls: Unknown option '-1'`），
+        目录标记只能靠 glob 循环；一次往返约 200ms，所以放后台线程 + 缓存，
+        否则每按一次 Tab 界面就卡一下。
+        """
+        try:
+            pos = self.out.index("insert")
+            if self.out.compare(pos, "<=", "input_start"):
+                return "break"
+            head = self.out.get("input_start", pos)
+        except tk.TclError:
+            return "break"
+        i = len(head)
+        while i > 0 and not head[i - 1].isspace():
+            i -= 1
+        token = head[i:]
+        if "/" in token:
+            d, frag = token.rsplit("/", 1)
+            base = d + "/"
+            lsdir = d or "/"
+        else:
+            frag, base, lsdir = token, "", "."
+        if not base and token.startswith("~"):
+            return "break"                        # 不做 ~ 展开，避免补出意外结果
+        word_start = "%s + %dc" % (self.out.index("input_start"), i)
+        self._tab_seq += 1
+        seq = self._tab_seq
+        cached = self._ls_cache.get(lsdir)
+        if cached is not None:
+            self._apply_complete(word_start, base, token, frag, cached)
+            return "break"
+
+        def work():
+            names = self._ls_names(lsdir, frag)
+            if names is None:
+                return
+            self._safe_call(lambda: self._tab_apply(seq, head, word_start,
+                                                    base, token, frag, names))
+
+        threading.Thread(target=work, daemon=True).start()
+        return "break"
+
+    def _ls_names(self, lsdir, frag=""):
+        """列目录，目录名带尾部 /。返回 None 表示查询失败（不缓存失败结果）"""
+        q = "'" + lsdir.replace("'", "'\\''") + "'"
+        pats = "%s/*" % q
+        if frag.startswith("."):                 # 和 bash 一样，敲 . 才补隐藏文件
+            pats += " %s/.[!.]*" % q
+        script = ('for f in %s; do if [ -d "$f" ]; then echo "$f/"; '
+                  'else echo "$f"; fi; done 2>/dev/null' % pats)
+        try:
+            r = stb_api.Adb(serial=self.app.adb_serial).run(["shell", script],
+                                                           timeout=15)
+        except Exception:
+            return None
+        names = []
+        prefix = lsdir.rstrip("/") + "/"
+        for ln in (r.get("stdout") or "").splitlines():
+            ln = ln.strip()
+            if not ln.startswith(prefix):
+                continue
+            name = ln[len(prefix):]
+            if any(c in name for c in "*?["):
+                continue                          # 没匹配上时 shell 会原样吐回 glob
+            names.append(name)
+        names = sorted(set(names))
+        try:
+            self._ls_cache[lsdir] = names
+        except Exception:
+            pass
+        return names
+
+    def _tab_apply(self, seq, head, word_start, base, token, frag, names):
+        """异步取回结果：期间用户改过这一行就丢弃，免得把字打乱"""
+        if seq != self._tab_seq:
+            return
+        try:
+            if self.out.get("input_start", "end-1c") != head:
+                return
+        except tk.TclError:
+            return
+        self._apply_complete(word_start, base, token, frag, names)
+
+    def _apply_complete(self, word_start, base, token, frag, names):
+        try:
+            cands = sorted(n for n in names if n.startswith(frag))
+            if not cands:
+                return
+            if len(cands) == 1:
+                fill = base + cands[0]
+            else:
+                common = os.path.commonprefix(cands)
+                if len(common) <= len(frag):
+                    self._append("  ".join(cands) + "\n")   # 补不动了，列出来让用户选
+                    return
+                fill = base + common
+            self.out.delete(word_start, "%s + %dc" % (word_start, len(token)))
+            self.out.insert(word_start, fill)
+            self.out.mark_set("insert", "%s + %dc" % (word_start, len(fill)))
+            self.out.see("end")
+        except tk.TclError:
+            pass
 
     # ---------------------------------------------------------- 日志
     def save_log(self):
