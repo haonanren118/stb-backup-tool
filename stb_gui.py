@@ -2678,9 +2678,9 @@ class TermWindow(object):
                                            command=self.disconnect)
         self.btn_ser_close.pack(side="left", padx=8)
 
-        # ---------------- 输出区
+        # ---------------- 输出区（同时就是输入区：像真终端一样在末尾直接打字）
         box = tk.Frame(win, bg="#1E1F22")
-        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.out = tk.Text(box, wrap="char", font=("Consolas", 10), bg="#1E1F22",
                            fg="#D6D9DE", insertbackground="#D6D9DE", bd=0,
                            padx=10, pady=8, highlightthickness=0, takefocus=1)
@@ -2688,18 +2688,15 @@ class TermWindow(object):
         self.out.configure(yscrollcommand=sb.set)
         self.out.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        # input_start 之后才是可编辑的输入区：回显和提示符一律插在它前面，
+        # 所以上面已经刷出来的输出改不动，光标也进不去。
+        self.out.mark_set("input_start", "end-1c")
+        self.out.mark_gravity("input_start", "left")
+        self._expect = None       # 刚发出去的命令，用来吞掉设备端那一遍回显
+        self._echo_buf = ""
         self.out.bind("<KeyPress>", self.on_key)
-
-        # ---------------- 底部：ADB 命令输入
-        self.cmd_bar = tk.Frame(win, bg=BG)
-        self.cmd_bar.pack(fill="x", padx=14, pady=(0, 14))
-        tk.Label(self.cmd_bar, text="adb shell", bg=BG, fg=SUB,
-                 font=MONO).pack(side="left")
-        self.entry = ttk.Entry(self.cmd_bar)
-        self.entry.pack(side="left", fill="x", expand=True, padx=8, ipady=2)
-        self.entry.bind("<Return>", self.send)
-        RoundedButton(self.cmd_bar, "发送", kind="primary", height=36, width=88,
-                      surface=BG, command=self.send).pack(side="left")
+        self.out.bind("<<Paste>>", self.on_paste)
+        self.out.bind("<<Cut>>", lambda e: "break")
 
         win.bind("<Escape>", lambda e: self.on_close())
         self.refresh_ports()
@@ -2728,8 +2725,8 @@ class TermWindow(object):
             while True:
                 kind, payload = self._q.get_nowait()
                 if kind == "data":
-                    self._append(payload.decode("utf-8", "replace")
-                                 .replace("\r\n", "\n"))
+                    self._feed(payload.decode("utf-8", "replace")
+                               .replace("\r\n", "\n"))
                 else:
                     payload()
         except queue.Empty:
@@ -2756,13 +2753,11 @@ class TermWindow(object):
         self.mode = mode
         self.par_adb.pack_forget()
         self.par_ser.pack_forget()
-        self.cmd_bar.pack_forget()
         if mode == "adb":
             self.tab_adb.set_kind("tab_on")
             self.tab_ser.set_kind("tab_off")
             self.par_adb.pack(fill="x", padx=14, pady=(0, 8),
                               before=self.out.master)
-            self.cmd_bar.pack(fill="x", padx=14, pady=(0, 14))
         else:
             self.tab_adb.set_kind("tab_off")
             self.tab_ser.set_kind("tab_on")
@@ -2837,12 +2832,13 @@ class TermWindow(object):
             return
         self.alive = True
         self._state("已连接（ADB）", GREEN)
-        self._append("[adb shell 已连接：%s]\n命令在下方输入框输入、回车发送；"
-                     "也可以直接点这块黑底打字，Ctrl+C 可复制。\n"
+        self._append("[adb shell 已连接：%s]\n直接在下面黑底里打字，回车发送；"
+                     "Ctrl+C 复制、Ctrl+V 粘贴。\n"
                      % (self.app.adb_serial or "默认设备"))
         threading.Thread(target=self._read_adb, daemon=True).start()
         try:
-            self.entry.focus_set()
+            self.out.focus_set()
+            self.out.mark_set("insert", "end-1c")
         except tk.TclError:
             pass
 
@@ -2916,17 +2912,52 @@ class TermWindow(object):
 
     # ---------------------------------------------------------- 输出
     def _append(self, text):
+        """输出插在 input_start 之前：它前面是历史，后面是用户正在敲的字
+
+        标记重力是 left，所以插完要自己把标记推到新插入内容的末尾，
+        否则它会一直贴在原处，越插越靠前。
+        """
         try:
             at_bottom = self.out.yview()[1] > 0.999
-            self.out.insert("end", text)
+            pos = self.out.index("input_start")
+            self.out.insert("input_start", text)
+            self.out.mark_set("input_start", "%s + %d chars" % (pos, len(text)))
             if at_bottom:
                 self.out.see("end")
         except tk.TclError:
             pass
 
+    def _feed(self, text):
+        """设备数据进输出区。发命令时 pty 会把它回显一遍，本地已经显示过，
+        这里把那一遍识别出来吞掉，否则同一条命令会出现两行。"""
+        if self._expect is not None:
+            buf = self._echo_buf + text
+            if buf.startswith(self._expect):
+                rest = buf[len(self._expect):]
+                if rest in ("", "\r") or (rest.strip("\r\n") == "" and not rest.endswith("\n")):
+                    self._echo_buf = buf          # 回显还没收全，等下一块
+                    return
+                self._expect = None
+                self._echo_buf = ""
+                text = rest.lstrip("\r\n")
+                if not text:
+                    return
+            elif self._expect.startswith(buf.rstrip("\r\n")):
+                self._echo_buf = buf              # 回显被拆成多块
+                return
+            else:
+                self._expect = None
+                self._echo_buf = ""
+                text = buf                        # 对不上就不动它，宁可多一行
+        self._append(text)
+
     def clear(self):
         try:
             self.out.delete("1.0", "end")
+            self.out.mark_set("input_start", "end-1c")
+            self.out.mark_set("insert", "end-1c")
+            self._expect = None
+            self._echo_buf = ""
         except tk.TclError:
             pass
 
@@ -2934,16 +2965,22 @@ class TermWindow(object):
     def send(self, _event=None):
         if self.mode != "adb":
             return "break"
-        line = self.entry.get()
-        self.entry.delete(0, "end")
-        if not line.strip():
+        try:
+            line = self.out.get("input_start", "end-1c")
+            # 这一行落成历史，输入点移到下一行
+            self.out.insert("end-1c", "\n")
+            self.out.mark_set("input_start", "end-1c")
+            self.out.mark_set("insert", "end-1c")
+            self.out.see("end")
+        except tk.TclError:
             return "break"
-        self._append("$ %s\n" % line)
         try:
             if self.proc is None or self.proc.poll() is not None:
                 self._append("[会话不在了，自动重连]\n")
                 self._open_adb()
                 return "break"
+            self._expect = line if line.strip() else None
+            self._echo_buf = ""
             self.proc.stdin.write((line + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except Exception as e:
@@ -2975,13 +3012,28 @@ class TermWindow(object):
                 return bytes([code - 64])
         return ch.encode("utf-8", "replace")
 
-    def on_key(self, e):
-        """输出区按键
+    def on_paste(self, _event=None):
+        """粘贴只允许落在输入区末尾，历史区动不了"""
+        if self.mode != "adb":
+            return "break"
+        try:
+            text = self.win.clipboard_get()
+        except tk.TclError:
+            return "break"
+        try:
+            self.out.insert("end-1c", text.replace("\r\n", "\n"))
+            self.out.mark_set("insert", "end-1c")
+            self.out.see("end")
+        except tk.TclError:
+            pass
+        return "break"
 
-        串口模式：按键即时下发，等同真终端。
-        ADB 模式：输出区本身只读（防止误改回显），但直接在这块黑底上打字要能用 ——
-        字符落到下方输入框、回车即发送；Ctrl 组合放行给 Text 处理，
-        否则 Ctrl+C 复制日志会被这里吞掉。
+    def on_key(self, e):
+        """终端按键
+
+        串口模式：按键即时下发，等同真终端（回显由设备端给）。
+        ADB 模式：在末尾直接编辑——只能改 input_start 之后的输入，前面的输出动不得；
+                 回车把这一行发出去；Ctrl 组合放行给 Text（复制/粘贴）。
         """
         if self.mode == "serial" and self.ser is not None and self.alive:
             data = self._key_bytes(e)
@@ -2993,21 +3045,38 @@ class TermWindow(object):
             return "break"
         if self.mode != "adb":
             return "break"
-        if e.state & 0x0004:                     # Ctrl 组合：交给 Text（复制/全选）
+        if e.state & 0x0004:                     # Ctrl 组合：交给 Text
             return ""
         ks = e.keysym
-        if ks == "Return":
-            self.send()
-            return "break"
         try:
-            self.entry.focus_set()               # 焦点转到输入框，后续按键走正常输入
+            if ks == "Return":
+                self.send()
+                return "break"
+            if ks in ("Up", "Down", "Home", "Prior", "Next", "Right", "End"):
+                self.out.mark_set("insert", "end-1c")
+                return "break"
+            # 光标不许落进历史区
+            if self.out.compare("insert", "<", "input_start"):
+                if ks == "BackSpace":
+                    return "break"
+                self.out.mark_set("insert", "end-1c")
             if ks == "BackSpace":
-                self.entry.delete(len(self.entry.get()) - 1, "end")
-            elif e.char and e.char >= " ":
-                self.entry.insert("end", e.char)
+                if self.out.compare("insert", "<=", "input_start"):
+                    return "break"
+                return None                      # 交给 Text 删一个字符
+            if ks == "Delete":
+                return None
+            if ks == "Left":
+                if self.out.compare("insert", "<=", "input_start"):
+                    return "break"
+                return None
+            if e.char and e.char >= " ":
+                self.out.insert("end-1c", e.char)
+                self.out.mark_set("insert", "end-1c")
+                self.out.see("end")
+            return "break"
         except tk.TclError:
-            pass
-        return "break"
+            return "break"
 
     # ---------------------------------------------------------- 日志
     def save_log(self):
