@@ -35,7 +35,7 @@ import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色
@@ -371,6 +371,98 @@ class GridTable(tk.Frame):
         return "break"
 
 
+# ---------------------------------------------------------------- 线性图标
+# 纪律十二（2026-12-08）：除桌面应用图标外，界面图标一律扁平单色线性，禁 emoji/
+# 渐变/拟物。这里全部用 canvas 原语手绘，粗细统一、颜色跟随按钮前景色。
+LINE_ICONS = ("tv", "keyboard", "plug", "link", "chat", "robot", "toolbox",
+              "mute", "vol0", "vol2", "search", "camera")
+
+
+def draw_line_icon(cv, name, cx, cy, size=16, color=TEXT, width=2):
+    """以 (cx, cy) 为中心画一个线性图标。图标定义在 16 单位坐标系里，
+    等比缩放到 size；width 为基准线宽，随 size 等比缩放。"""
+    s = float(size)
+    h = s / 2.0
+    w = max(1, int(round(width * size / 16.0)))
+    ox, oy = cx - h, cy - h
+
+    def L(x1, y1, x2, y2):
+        cv.create_line(ox + x1 * s / 16, oy + y1 * s / 16,
+                       ox + x2 * s / 16, oy + y2 * s / 16,
+                       fill=color, width=w, capstyle="round", joinstyle="round")
+
+    def R(x1, y1, x2, y2):
+        cv.create_rectangle(ox + x1 * s / 16, oy + y1 * s / 16,
+                            ox + x2 * s / 16, oy + y2 * s / 16,
+                            outline=color, width=w)
+
+    def O(x1, y1, x2, y2):
+        cv.create_oval(ox + x1 * s / 16, oy + y1 * s / 16,
+                       ox + x2 * s / 16, oy + y2 * s / 16,
+                       outline=color, width=w)
+
+    def A(x1, y1, x2, y2, start, extent):
+        cv.create_arc(ox + x1 * s / 16, oy + y1 * s / 16,
+                      ox + x2 * s / 16, oy + y2 * s / 16,
+                      start=start, extent=extent, style="arc",
+                      outline=color, width=w)
+
+    def DOT(x, y, r=1.0):
+        cv.create_oval(ox + (x - r) * s / 16, oy + (y - r) * s / 16,
+                       ox + (x + r) * s / 16, oy + (y + r) * s / 16,
+                       fill=color, outline="")
+
+    def P(*pts):
+        flat = []
+        for px, py in pts:
+            flat += [ox + px * s / 16, oy + py * s / 16]
+        cv.create_polygon(flat, fill="", outline=color, width=w,
+                          joinstyle="round")
+
+    def SPK():                       # 喇叭本体（静音/音量共用）
+        P((1, 6), (4, 6), (7.5, 2.5), (7.5, 13.5), (4, 10), (1, 10))
+
+    if name == "tv":
+        R(1, 3.5, 15, 12.5)
+        L(5, 0.5, 8, 3.5); L(11, 0.5, 8, 3.5)      # 天线
+        L(8, 12.5, 8, 15); L(5, 15, 11, 15)        # 底座
+    elif name == "keyboard":
+        R(1, 4, 15, 12.5)
+        for x in (3, 6, 9, 12):
+            L(x, 6.5, x + 1, 6.5); L(x, 9, x + 1, 9)
+        L(5, 11, 11, 11)                            # 空格键
+    elif name == "plug":
+        L(6, 0.5, 6, 4); L(10, 0.5, 10, 4)         # 插脚
+        R(4, 4, 12, 10.5)
+        L(8, 10.5, 8, 15.5)                         # 线
+    elif name == "link":
+        O(1, 5, 9.5, 11.5); O(6.5, 5, 15, 11.5)    # 两节链环
+    elif name == "chat":
+        R(1.5, 2.5, 14.5, 11)
+        L(5, 11, 4, 15); L(4, 15, 8.5, 11)         # 气泡尾巴
+    elif name == "robot":
+        L(8, 0.5, 8, 3); DOT(8, 1, 0.8)            # 天线
+        R(3, 3, 13, 13)
+        DOT(6.2, 8, 1.1); DOT(9.8, 8, 1.1)         # 眼
+        L(6, 10.8, 10, 10.8)                        # 嘴
+    elif name == "toolbox":
+        A(5.5, 1.5, 10.5, 6.5, 180, 180)           # 提手
+        R(1, 5, 15, 14.5)
+        L(1, 9.5, 15, 9.5)                          # 分层线
+    elif name == "mute":
+        SPK(); L(10, 6, 14, 10); L(14, 6, 10, 10)
+    elif name == "vol0":
+        SPK(); A(9.5, 5, 13, 11, -60, 120)
+    elif name == "vol2":
+        SPK(); A(9.5, 5, 13, 11, -60, 120)
+        A(11, 2.5, 15.5, 13.5, -60, 120)
+    elif name == "search":
+        O(2, 2, 11, 11); L(11, 11, 15, 15)
+    elif name == "camera":
+        R(4.5, 2, 11.5, 4.5); R(1, 4.5, 15, 13.5)
+        O(5.5, 6.5, 10.5, 11.5)
+
+
 class RoundedButton(tk.Canvas):
     """圆角按钮：实心/描边、hover、禁用态，样式对齐原工具。"""
 
@@ -390,7 +482,7 @@ class RoundedButton(tk.Canvas):
 
         w = tkfont.Font(font=self._font).measure(text) + padx * 2
         if icon:
-            w += tkfont.Font(font=("Segoe UI Emoji", 10)).measure(icon) + 4
+            w += (14 if height <= 36 else 16) + 9   # 线性图标固定盒宽
         self._width = width or w
 
         super().__init__(master, width=self._width, height=height, bg=surface,
@@ -424,10 +516,10 @@ class RoundedButton(tk.Canvas):
                            highlightbackground=p["bd"])
         cy = self._height / 2.0
         if self._icon:
-            self.create_text(14, cy, text=self._icon, anchor="w",
-                             font=("Segoe UI Emoji", 10), fill=p["fg"])
-            iw = tkfont.Font(font=("Segoe UI Emoji", 10)).measure(self._icon) + 4
-            self.create_text(14 + iw, cy, text=self._text, anchor="w",
+            s = 14 if self._height <= 36 else 16
+            draw_line_icon(self, self._icon, 14 + s / 2.0 + 1, cy,
+                           size=s, color=p["fg"])
+            self.create_text(14 + s + 9, cy, text=self._text, anchor="w",
                              font=self._font, fill=p["fg"])
         else:
             self.create_text(self._width / 2.0, cy, text=self._text,
@@ -1656,6 +1748,9 @@ class ToolWindow(object):
 
     # ---------------- 遥控页构件
     RV_CARD = "#F7F8FA"
+    # 右侧三张卡片宽度。原来 300，页面在 940 宽窗口下尚余 46px 没用上，
+    # 型号名长一点（X96Max_Plus2_AI）就会顶到卡片右缘、把「● 在线」裁成半个字
+    RV_W = 340
 
     def _rv_card(self, parent, w, h, radius=16, fill=None):
         """圆角卡片：返回 (画布, 内容框)，内容框已铺满整张卡片"""
@@ -1672,14 +1767,20 @@ class ToolWindow(object):
 
     @staticmethod
     def _rv_key(cv, cx, cy, w, h, cmd, glyph="", font=None, fill="#FFFFFF",
-                border="#E6E7EB", fg="#33363B", radius=None):
-        """在画布上画一个圆角（或圆形）按键，带 hover 手型与点击"""
+                border="#E6E7EB", fg="#33363B", radius=None, icon=""):
+        """在画布上画一个圆角（或圆形）按键，带 hover 手型与点击。
+
+        icon：LINE_ICONS 里的线性图标名（纪律十二，取代 emoji glyph）；
+        glyph 保留给 ← / ⌂ / ≡ 这类单色文本符号。
+        """
         tag = "rv%d" % (getattr(cv, "_rvn", 0) + 1)
         cv._rvn = getattr(cv, "_rvn", 0) + 1
         ph = _rr_photo(w, h, h // 2 if radius is None else radius, fill, border)
         if ph is not None:
             cv.create_image(cx, cy, anchor="center", image=ph, tags=(tag,))
-        if glyph:
+        if icon:
+            draw_line_icon(cv, icon, cx, cy, size=16, color=fg, width=2)
+        elif glyph:
             cv.create_text(cx, cy, text=glyph, font=font or FONT_L, fill=fg,
                            tags=(tag,))
         cv.tag_bind(tag, "<Button-1>", lambda e: cmd())
@@ -1749,7 +1850,7 @@ class ToolWindow(object):
                       outline=RED, width=2)
         cv.create_line(68, 35, 68, 48, fill=RED, width=2)
         self._rv_key(cv, 232, 48, 42, 42, lambda: self._send_key("mute"),
-                     glyph="🔇", font=("Segoe UI Emoji", 11))
+                     icon="mute")
 
         # 返回 / 主页 / 菜单
         for cx, glyph, name in ((68, "←", "back"), (150, "⌂", "home"),
@@ -1759,19 +1860,20 @@ class ToolWindow(object):
 
         # 音量：左右两半，中间一条细缝（对齐参考图的摇摆键）
         self._rv_key(cv, 114, 402, 84, 42, lambda: self._send_key("vol_down"),
-                     glyph="🔈", font=("Segoe UI Emoji", 10), radius=13)
+                     icon="vol0", radius=13)
         self._rv_key(cv, 186, 402, 84, 42, lambda: self._send_key("vol_up"),
-                     glyph="🔊", font=("Segoe UI Emoji", 10), radius=13)
+                     icon="vol2", radius=13)
         cv.create_line(150, 391, 150, 413, fill="#E6E7EB")
 
         # 底部两个小圆：搜索 / 相机
         self._rv_key(cv, 116, 456, 34, 34, lambda: self._send_key("search"),
-                     glyph="🔍", font=("Segoe UI Emoji", 9))
+                     icon="search")
         self._rv_key(cv, 184, 456, 34, 34, lambda: self._send_key("camera"),
-                     glyph="📷", font=("Segoe UI Emoji", 9))
+                     icon="camera")
 
     def _rv_device(self, parent):
-        cv, box = self._rv_card(parent, 300, 106)
+        W = self.RV_W
+        cv, box = self._rv_card(parent, W, 106)
         cv.pack(anchor="w")
 
         ic = tk.Canvas(box, width=48, height=48, bg=self.RV_CARD,
@@ -1781,30 +1883,32 @@ class ToolWindow(object):
         if ph is not None:
             ic.create_image(0, 0, anchor="nw", image=ph)
             ic.keep = ph
-        ic.create_text(24, 24, text="📺", font=("Segoe UI Emoji", 13))
+        draw_line_icon(ic, "tv", 24, 24, size=26, color=BLUE)
 
-        info = tk.Frame(box, bg=self.RV_CARD)
-        info.place(x=78, y=20)
-        tk.Label(info, text="当前控制设备", bg=self.RV_CARD, fg=MUTED,
-                 font=FONT_S).pack(anchor="w")
-        line = tk.Frame(info, bg=self.RV_CARD)
-        line.pack(anchor="w", pady=(1, 0))
-        self.rv_model = tk.Label(line, text="—", bg=self.RV_CARD, fg=TEXT,
-                                 font=(UI, 15, "bold"))
-        self.rv_model.pack(side="left")
-        self.rv_badge = tk.Label(line, text="● 离线", bg=self.RV_CARD, fg=MUTED,
+        hdr = tk.Frame(box, bg=self.RV_CARD)
+        hdr.place(x=78, y=16)
+        tk.Label(hdr, text="当前控制设备", bg=self.RV_CARD, fg=MUTED,
+                 font=FONT_S).pack(side="left")
+        # 徽标跟在灰色小标题后面：标题行右侧空间足够，绝不会像原先那样
+        # 被长型号名（X96Max_Plus2_AI）挤到卡片右缘、裁成「● 在」半个字
+        self.rv_badge = tk.Label(hdr, text="● 离线", bg=self.RV_CARD, fg=MUTED,
                                  font=FONT_S)
-        self.rv_badge.pack(side="left", padx=(10, 0))
+        self.rv_badge.pack(side="left", padx=(8, 0))
+        # 型号独占一行，超长时按真实字宽截断补省略号（兜底）
+        self.rv_model = tk.Label(box, text="—", bg=self.RV_CARD, fg=TEXT,
+                                 font=(UI, 15, "bold"), anchor="w")
+        self.rv_model.place(x=78, y=38)
         self.rv_serial = tk.Label(box, text="Serial: —", bg=self.RV_CARD, fg=MUTED,
-                                  font=FONT_S)
+                                  font=FONT_S, anchor="w")
         self.rv_serial.place(x=78, y=76)
 
         RoundedButton(box, "刷新", kind="link", height=26, width=54,
                       surface=self.RV_CARD, command=self._rv_sync).place(
-            x=300 - 54 - 14, y=18)
+            x=W - 54 - 14, y=18)
 
     def _rv_text(self, parent):
-        cv, box = self._rv_card(parent, 300, 124)
+        W = self.RV_W
+        cv, box = self._rv_card(parent, W, 124)
         cv.pack(anchor="w", pady=(12, 0))
 
         ic = tk.Canvas(box, width=34, height=34, bg=self.RV_CARD,
@@ -1814,30 +1918,42 @@ class ToolWindow(object):
         if ph is not None:
             ic.create_image(0, 0, anchor="nw", image=ph)
             ic.keep = ph
-        ic.create_text(17, 17, text="⌨", font=(UI, 12), fill=ORANGE)
+        draw_line_icon(ic, "keyboard", 17, 17, size=18, color=ORANGE)
 
         tk.Label(box, text="快捷文本输入", bg=self.RV_CARD, fg=TEXT,
                  font=FONT_LB).place(x=62, y=24)
 
         self.remote_text = tk.StringVar()
         ent = ttk.Entry(box, textvariable=self.remote_text, font=FONT)
-        ent.place(x=18, y=68, width=300 - 36 - 76, height=32)
+        ent.place(x=18, y=68, width=W - 36 - 76, height=32)
         ent.bind("<Return>", lambda e: self._send_text())
         RoundedButton(box, "发送", kind="orange", height=32, width=68,
                       surface=self.RV_CARD,
-                      command=self._send_text).place(x=300 - 18 - 68, y=68)
+                      command=self._send_text).place(x=W - 18 - 68, y=68)
 
     def _rv_log(self, parent):
-        cv, box = self._rv_card(parent, 300, 236)
+        W = self.RV_W
+        cv, box = self._rv_card(parent, W, 236)
         cv.pack(anchor="w", pady=(12, 0))
         tk.Label(box, text="操作记录", bg=self.RV_CARD, fg=MUTED,
                  font=FONT_S).place(x=18, y=12)
         t = tk.Text(box, height=6, wrap="word", font=MONO, bg=WHITE, fg="#5F6368",
                     bd=0, padx=10, pady=8, highlightthickness=1,
                     highlightbackground="#ECEDF0", state="disabled")
-        t.place(x=18, y=36, width=300 - 36, height=236 - 36 - 14)
+        t.place(x=18, y=36, width=W - 36, height=236 - 36 - 14)
         self.outs["remote"] = t
         self.rv_tip = t
+
+    @staticmethod
+    def _rv_fit(text, font, maxw):
+        """按真实字宽截断并补省略号：宁可少显示几个字，也不让文字压出卡片外。
+        留 4px 余量，因为 measure 与 place 的实际宽度有零点几像素的出入"""
+        f = tkfont.Font(font=font)
+        if f.measure(text) + 4 <= maxw:
+            return text
+        while text and f.measure(text + "…") + 4 > maxw:
+            text = text[:-1]
+        return text + "…"
 
     def _rv_sync(self):
         """刷新「当前控制设备」卡片上的型号 / 在线状态 / 串号"""
@@ -1845,10 +1961,14 @@ class ToolWindow(object):
             serial = self.app.adb_serial or ""
             info = getattr(self.app, "dev_info", None) or {}
             online = bool(serial) and (stb_api.adb_device_map() or {}).get(serial, "") == "device"
-            self.rv_model.configure(text=info.get("model") or "未连接盒子")
             self.rv_badge.configure(text="● 在线" if online else "● 离线",
                                     fg=GREEN if online else MUTED)
-            self.rv_serial.configure(text="Serial: %s" % (serial or "—"))
+            # 型号 / 串号按真实字宽截断，量出来再放，别赌字体度量
+            self.rv_model.configure(text=self._rv_fit(
+                info.get("model") or "未连接盒子", (UI, 15, "bold"),
+                self.RV_W - 78 - 16))
+            self.rv_serial.configure(text=self._rv_fit(
+                "Serial: %s" % (serial or "—"), FONT_S, self.RV_W - 78 - 16))
         except tk.TclError:
             pass
 
@@ -2588,8 +2708,67 @@ class ToolWindow(object):
 
 
 # ============================================================ 终端窗口
+class _PtyText(object):
+    """把 `adb shell -t -t` 的字节流整理成能塞进 Text 的文本
+
+    真终端是有 pty 的：设备端会打提示符、自己回显命令、ls 按列排版。
+    但 pty 吐出来的东西不能直接进 Text：
+
+    - 行尾是 `\\r\\r\\r\\n`（ECHO 与 ONLCR 叠了两层），直接塞会多出空行；
+    - 裸 `\\r` 可能被拆到下一个数据块里，折换行时会折成两个；
+    - ANSI 转义（颜色、光标移动）Text 认不了，留着就是一串乱码方块。
+    """
+
+    # CSI（颜色/光标）、OSC（改标题）、以及两字节的 ESC x
+    _ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]"
+                       r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                       r"|[@-Z\\-_])")
+
+    def __init__(self):
+        self.pend_cr = 0         # 块尾挂起的 \r 个数：不知道后面跟不跟 \n，先不能下结论
+        self.carry = ""          # 上一块末尾没结束的转义序列
+
+    def reset(self):
+        self.pend_cr = 0
+        self.carry = ""
+
+    def feed(self, s):
+        if self.carry:
+            s = self.carry + s
+            self.carry = ""
+        if not s:
+            return ""
+        if self.pend_cr:
+            # 挂着的 \r 要先看这一块开头还有没有连着 —— 按字节到达时
+            # \r\r\r\n 会被拆成四次，只有等非 \r 的字符出现才能定它是几个换行
+            lead = 0
+            while lead < len(s) and s[lead] == "\r":
+                lead += 1
+            if lead:
+                self.pend_cr += lead
+                s = s[lead:]
+                if not s:
+                    return ""
+            self.pend_cr = 0
+            if s.startswith("\n"):
+                s = s[1:]                        # \r…\n 是同一个换行，别出两个
+            s = "\n" + s                         # 孤立的 \r 也当换行
+        s = re.sub(r"\r+\n", "\n", s)            # 这一块里完整的 \r\r\r\n / \r\n
+        cut = s.rstrip("\r")                     # 块尾的 \r 挂起来，等下一块
+        if cut != s:
+            self.pend_cr += len(s) - len(cut)
+            s = cut
+        s = s.replace("\r", "\n")                # 块中间的孤立 \r（进度条之类）
+        s = self._ANSI.sub("", s)
+        i = s.rfind("\x1b")                      # 转义被拆成两块：留着下次再拼
+        if 0 <= i and len(s) - i <= 64:
+            self.carry = s[i:]
+            s = s[:i]
+        return s
+
+
 class TermWindow(object):
-    """终端：ADB Shell（行模式）+ 串口（字符模式，可按键打断 U-Boot）"""
+    """终端：ADB Shell（真 pty）+ 串口（字符模式，可按键打断 U-Boot）"""
 
     BAUD = ("9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600")
 
@@ -2621,11 +2800,11 @@ class TermWindow(object):
         top.pack(fill="x", padx=14, pady=(14, 8))
         self.tab_adb = RoundedButton(top, "ADB Shell", kind="tab_on", height=40,
                                      radius=8, font=FONT_TAB, surface=BG,
-                                     icon="🔗", command=lambda: self.set_mode("adb"))
+                                     icon="link", command=lambda: self.set_mode("adb"))
         self.tab_adb.pack(side="left")
         self.tab_ser = RoundedButton(top, "串口 TTL", kind="tab_off", height=40,
                                      radius=8, font=FONT_TAB, surface=BG,
-                                     icon="🔌", command=lambda: self.set_mode("serial"))
+                                     icon="plug", command=lambda: self.set_mode("serial"))
         self.tab_ser.pack(side="left", padx=(8, 0))
         self.lbl_state = tk.Label(top, text="● 未连接", bg=BG, fg=RED, font=FONT_L)
         self.lbl_state.pack(side="left", padx=(16, 0))
@@ -2692,8 +2871,11 @@ class TermWindow(object):
         # 所以上面已经刷出来的输出改不动，光标也进不去。
         self.out.mark_set("input_start", "end-1c")
         self.out.mark_gravity("input_start", "left")
-        self._expect = None       # 刚发出去的命令，用来吞掉设备端那一遍回显
-        self._echo_buf = ""
+        self._pty = False         # 这条 adb shell 是否拿到 pty（真终端）——设备自己回显
+        self._ptyf = _PtyText()   # pty 字节流的整理器（\r\r\n 与 ANSI）
+        self._pend = None         # 刚发出去、还没等到回显的那一行（只用于兜底提示）
+        self._pend_n = 0
+        self._pend_warned = False
         self._hist = []           # 命令历史（只在本次窗口内，上行/下行翻）
         self._hist_idx = None     # None = 正在编辑新行
         self._hist_draft = ""     # 翻历史前没发出去的那半行，翻回来要还原
@@ -2738,8 +2920,13 @@ class TermWindow(object):
             while True:
                 kind, payload = self._q.get_nowait()
                 if kind == "data":
-                    self._feed(payload.decode("utf-8", "replace")
-                               .replace("\r\n", "\n"))
+                    text = payload.decode("utf-8", "replace")
+                    if self._pty and self.mode == "adb":
+                        text = self._ptyf.feed(text)      # pty 的 \r\r\n 与 ANSI 在这层清掉
+                    else:
+                        text = text.replace("\r\n", "\n")
+                    if text:
+                        self._feed(text)
                 else:
                     payload()
         except queue.Empty:
@@ -2808,6 +2995,7 @@ class TermWindow(object):
 
     def disconnect(self):
         self.alive = False
+        self._pty = False
         if self.proc is not None:
             try:
                 self.proc.stdin.close()
@@ -2834,7 +3022,7 @@ class TermWindow(object):
         cmd = [adb]
         if self.app.adb_serial:
             cmd += ["-s", self.app.adb_serial]
-        cmd += ["shell"]
+        cmd += ["shell", "-t", "-t"]      # 两个 -t 才强制分配 pty：单写一个，adb 说 stdin 不是终端就不给
         try:
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2844,8 +3032,14 @@ class TermWindow(object):
             self._state("连接失败", RED)
             return
         self.alive = True
+        self._pty = True
+        self._ptyf.reset()
+        self._pend = None
+        self._pend_n = 0
+        self._pend_warned = False
         self._state("已连接（ADB）", GREEN)
-        self._append("[adb shell 已连接：%s]\n直接在黑底里打字、回车发送；"
+        self._append("[adb shell 已连接：%s]\n"
+                     "提示符和设备回显都由设备给，直接在黑底里打字、回车执行；"
                      "↑↓ 历史、Tab 补全路径、Ctrl+C 中断、Ctrl+L 清屏。\n"
                      % (self.app.adb_serial or "默认设备"))
         threading.Thread(target=self._read_adb, daemon=True).start()
@@ -2967,27 +3161,13 @@ class TermWindow(object):
             pass
 
     def _feed(self, text):
-        """设备数据进输出区。发命令时 pty 会把它回显一遍，本地已经显示过，
-        这里把那一遍识别出来吞掉，否则同一条命令会出现两行。"""
-        if self._expect is not None:
-            buf = self._echo_buf + text
-            if buf.startswith(self._expect):
-                rest = buf[len(self._expect):]
-                if rest in ("", "\r") or (rest.strip("\r\n") == "" and not rest.endswith("\n")):
-                    self._echo_buf = buf          # 回显还没收全，等下一块
-                    return
-                self._expect = None
-                self._echo_buf = ""
-                text = rest.lstrip("\r\n")
-                if not text:
-                    return
-            elif self._expect.startswith(buf.rstrip("\r\n")):
-                self._echo_buf = buf              # 回显被拆成多块
-                return
-            else:
-                self._expect = None
-                self._echo_buf = ""
-                text = buf                        # 对不上就不动它，宁可多一行
+        """设备数据进输出区
+
+        pty 模式下命令回显由设备自己给（连提示符一起），本地已经把那行清掉了，
+        所以这里不再需要「识别并吞掉回显」——直接落字就是真终端的样子。
+        设备一说话就说明回显是通的，把等回显的兜底计时器撤掉。
+        """
+        self._pend = None
         self._append(text)
 
     def clear(self):
@@ -2995,10 +3175,14 @@ class TermWindow(object):
             self.out.delete("1.0", "end")
             self.out.mark_set("input_start", "end-1c")
             self.out.mark_set("insert", "end-1c")
-            self._expect = None
-            self._echo_buf = ""
+            self._pending_reset()
+            self._ptyf.reset()
         except tk.TclError:
             pass
+
+    def _pending_reset(self):
+        self._pend = None
+        self._pend_n += 1
 
     # ---------------------------------------------------------- ADB 发送
     def send(self, _event=None):
@@ -3006,11 +3190,6 @@ class TermWindow(object):
             return "break"
         try:
             line = self.out.get("input_start", "end-1c")
-            # 这一行落成历史，输入点移到下一行
-            self.out.insert("end-1c", "\n")
-            self.out.mark_set("input_start", "end-1c")
-            self.out.mark_set("insert", "end-1c")
-            self.out.see("end")
         except tk.TclError:
             return "break"
         if line.strip() and (not self._hist or self._hist[-1] != line):
@@ -3023,13 +3202,42 @@ class TermWindow(object):
                 self._append("[会话不在了，自动重连]\n")
                 self._open_adb()
                 return "break"
-            self._expect = line if line.strip() else None
-            self._echo_buf = ""
+            if self._pty:
+                # pty 会自己把这一行回显出来（接在当前提示符后面），
+                # 所以本地先清空输入区——不清的话同一行会显示两遍。
+                self._set_input("")
+            else:
+                self.out.insert("end-1c", "\n")
+                self.out.mark_set("input_start", "end-1c")
+                self.out.mark_set("insert", "end-1c")
+                self.out.see("end")
             self.proc.stdin.write((line + "\n").encode("utf-8"))
             self.proc.stdin.flush()
+            if self._pty:
+                self._pend = line
+                self._pend_n += 1
+                n = self._pend_n           # 固定序号：之后再发命令时这次兜底就作废
+                try:
+                    self.win.after(1800, lambda: self._pend_late(n, line))
+                except tk.TclError:
+                    pass
         except Exception as e:
             self._append("[发送失败：%s]\n" % e)
         return "break"
+
+    def _pend_late(self, n, line):
+        """发出去了却一直没等到回显：这台设备的 shell 大概没给 pty。
+
+        不能让那一行凭空消失（用户会以为没发出去），补一行本地显示并说明一次。
+        """
+        if n != self._pend_n or self._pend != line:
+            return
+        self._pending_reset()
+        self._append(line + "\n")
+        if not self._pend_warned:
+            self._pend_warned = True
+            self._append("[没等到设备回显：这台设备的 shell 可能不支持 pty，"
+                         "命令已按本地显示。]\n")
 
     # ---------------------------------------------------------- 串口按键
     @staticmethod
@@ -3239,19 +3447,35 @@ class TermWindow(object):
         return ""
 
     def _interrupt(self):
-        """把 ^C 送进设备端中断正在跑的命令，并清掉本地这半行（等同 bash 行为）"""
-        self._expect = None
-        self._echo_buf = ""
-        self._set_input("")
+        """把 ^C 送进设备端中断正在跑的命令（真终端就是这个行为）"""
+        self._pending_reset()
         try:
             if self.proc is not None and self.proc.poll() is None:
+                if self._pty:
+                    # 真终端里已经敲的字会留在行上，^C 接在后面；
+                    # pty 只回显 ^C 和新提示符，不会再把那半行吐回来
+                    self._flush_input()
+                else:
+                    self._set_input("")
                 self.proc.stdin.write(b"\x03")
                 self.proc.stdin.flush()
             elif self.ser is not None and self.alive:
+                self._set_input("")
                 self.ser.write(b"\x03")
         except Exception:
             pass
         return "break"
+
+    def _flush_input(self):
+        """把输入区那半行落到输出区（不清就等于没敲过）"""
+        try:
+            txt = self.out.get("input_start", "end-1c")
+        except tk.TclError:
+            return
+        if not txt:
+            return
+        self._set_input("")
+        self._append(txt)
 
     def _set_input(self, text):
         """整行替换输入区（历史翻页、清行都走这里）"""
@@ -3581,12 +3805,12 @@ class App(object):
         top.pack(fill="x", padx=18, pady=(16, 10))
         self.tab_net = RoundedButton(top, "ADB 模式（网络 / USB 调试）", kind="tab_on",
                                      height=46, radius=8, font=FONT_TAB, surface=BG,
-                                     icon="📺", padx=16,
+                                     icon="tv", padx=16,
                                      command=lambda: self._set_mode("net"))
         self.tab_net.pack(side="left")
         self.tab_direct = RoundedButton(top, "USB 直连", kind="tab_off",
                                         height=46, radius=8, font=FONT_TAB, surface=BG,
-                                        icon="🔌", padx=16,
+                                        icon="plug", padx=16,
                                         command=lambda: self._set_mode("direct"))
         self.tab_direct.pack(side="left", padx=(8, 0))
         self.lbl_conn = tk.Label(top, text="● 未连接", bg=BG, fg=RED, font=FONT_L)
@@ -3607,16 +3831,16 @@ class App(object):
         self.btn_scan_lan.pack(side="left")
         self.btn_feedback = RoundedButton(r1, "反馈群 %s" % FEEDBACK_QQ,
                                           kind="link", height=36, surface=WHITE,
-                                          icon="💬", command=self.on_feedback)
+                                          icon="chat", command=self.on_feedback)
         self.btn_feedback.pack(side="right")
         self.btn_agent = RoundedButton(top, "智能体接入", kind="link", height=36,
-                                       surface=BG, icon="🤖", command=self.on_agent)
+                                       surface=BG, icon="robot", command=self.on_agent)
         self.btn_agent.pack(side="right", padx=(0, 10))
         self.btn_tools = RoundedButton(top, "工具箱", kind="link", height=36,
-                                       surface=BG, icon="🧰", command=self.on_tools)
+                                       surface=BG, icon="toolbox", command=self.on_tools)
         self.btn_tools.pack(side="right", padx=(0, 10))
         self.btn_term = RoundedButton(top, "终端", kind="link", height=36,
-                                      surface=BG, icon="⌨", command=self.on_terminal)
+                                      surface=BG, icon="keyboard", command=self.on_terminal)
         self.btn_term.pack(side="right", padx=(0, 10))
 
         r2 = tk.Frame(conn, bg=WHITE)
