@@ -22,19 +22,20 @@ import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.0.6"
+APP_VERSION = "0.0.7"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色
@@ -87,6 +88,7 @@ PALETTE = {
                  dis_bg="#FBFBFC", dis_fg="#C4C7CD", dis_bd="#EDEFF2"),
     "tab_on": dict(bg=BLUE, fg=WHITE, bd=BLUE, hover=BLUE),
     "tab_off": dict(bg=WHITE, fg="#33363B", bd="#D5D7DC", hover="#F7F8FA"),
+    "orange": dict(bg=ORANGE, fg=WHITE, bd=ORANGE, hover="#D97D00", dis_bg="#F7DDB4"),
 }
 
 _RR_CACHE = {}
@@ -559,6 +561,2451 @@ def save_cfg(data):
         pass
 
 
+# ============================================================ 工具箱窗口
+def _place_center(win, parent, w, h):
+    """子窗口居中对齐主窗口（避免 Toplevel 默认落在屏幕左上角）
+
+    先 withdraw、设好位置再 deiconify：否则 Tk 会先把窗口映射到默认位置，
+    用户能看到左上角闪一下再跳过来。
+    """
+    try:
+        win.withdraw()
+    except tk.TclError:
+        pass
+    try:
+        parent.update_idletasks()
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        if pw <= 1 or ph <= 1:
+            px, py, pw, ph = 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        x = max(12, min(px + (pw - w) // 2, sw - w - 12))
+        y = max(12, min(py + (ph - h) // 2, sh - h - 48))
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    except tk.TclError:
+        win.geometry("%dx%d" % (w, h))
+    try:
+        win.after_idle(win.deiconify)
+    except tk.TclError:
+        pass
+
+
+TOOL_ITEMS = (("size-check", "分区大小核对"),
+              ("remount", "系统可写"),
+              ("adb-port", "固化 ADB 端口"),
+              ("apps", "应用管理"),
+              ("procs", "进程管理"),
+              ("install", "应用安装"),
+              ("transfer", "文件传送"),
+              ("files", "文件管理"),
+              ("bootanim", "换开机动画"),
+              ("wm", "改分辨率 / DPI"),
+              ("logs", "抓全量日志"),
+              ("screencap", "截屏"),
+              ("wipe-data", "清 Data 分区"),
+              ("remote", "虚拟遥控"),
+              ("keymap", "遥控键值"),
+              ("adb-server", "ADB 服务"))
+
+
+# 遥控键值页「改成」下拉里的常用目标键，顺序按使用频率
+KM_KEYS = ("HOME", "BACK", "MENU", "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT",
+           "DPAD_RIGHT", "DPAD_CENTER", "ENTER", "VOLUME_UP", "VOLUME_DOWN",
+           "MUTE", "POWER", "MEDIA_PLAY_PAUSE", "MEDIA_NEXT", "MEDIA_PREVIOUS",
+           "MEDIA_STOP", "CHANNEL_UP", "CHANNEL_DOWN", "INFO", "SETTINGS",
+           "SEARCH", "APP_SWITCH", "MOVE_HOME", "TV", "GUIDE", "BOOKMARK",
+           "PROG_RED", "PROG_GREEN", "PROG_YELLOW", "PROG_BLUE")
+
+
+class ToolWindow(object):
+    """工具箱：16 项维护功能，独立窗口，复用主界面的连接与存档路径"""
+
+    def __init__(self, app):
+        self.app = app
+        self.pages = {}
+        self.outs = {}
+        self.app_items = []
+        self._q = queue.Queue()
+
+        win = tk.Toplevel(app.root)
+        self.win = win
+        win.title("工具箱 - %s v%s" % (APP_TITLE, APP_VERSION))
+        win.minsize(860, 640)
+        _place_center(win, app.root, 940, 680)
+        win.configure(bg=BG)
+        win.transient(app.root)
+        try:
+            win.iconbitmap(_icon_path())
+        except Exception:
+            pass
+
+        leftbox = tk.Frame(win, bg=WHITE, width=196,
+                           highlightthickness=1, highlightbackground=GRP)
+        leftbox.pack(side="left", fill="y", padx=(12, 0), pady=12)
+        leftbox.pack_propagate(False)
+        tk.Label(leftbox, text="工具箱", bg=WHITE, fg=TEXT,
+                 font=(UI, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 10))
+
+        # 导航项已经超过一屏（16 项），放不下时才挂滚动条，免得小屏上最后几项被裁掉
+        lcv = tk.Canvas(leftbox, bg=WHITE, highlightthickness=0, bd=0)
+        lbar = ttk.Scrollbar(leftbox, orient="vertical", command=lcv.yview)
+        lcv.configure(yscrollcommand=lbar.set)
+        lcv.pack(side="left", fill="both", expand=True)
+        left = tk.Frame(lcv, bg=WHITE)
+        lwid = lcv.create_window((0, 0), window=left, anchor="nw", width=178)
+        self._lbar_on = [False]
+
+        def on_wheel(e):
+            if self._lbar_on[0]:
+                lcv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+        def sync_scroll(_=None):
+            lcv.configure(scrollregion=lcv.bbox("all"))
+            need = left.winfo_reqheight() > lcv.winfo_height() + 1
+            if need and not self._lbar_on[0]:
+                lbar.pack(side="right", fill="y")
+                self._lbar_on[0] = True
+            elif not need and self._lbar_on[0]:
+                lbar.pack_forget()
+                self._lbar_on[0] = False
+            lcv.itemconfigure(lwid, width=lcv.winfo_width())
+
+        left.bind("<Configure>", sync_scroll)
+        lcv.bind("<Configure>", sync_scroll)
+        lcv.bind("<MouseWheel>", on_wheel)
+        left.bind("<MouseWheel>", on_wheel)
+
+        self.nav = {}
+        for key, title in TOOL_ITEMS:
+            btn = RoundedButton(left, title, kind="tab_off", height=32, radius=6,
+                                width=162, font=FONT, surface=WHITE,
+                                command=lambda k=key: self.show(k))
+            btn.pack(padx=12, pady=1)
+            btn.bind("<MouseWheel>", on_wheel)
+            self.nav[key] = btn
+        win.after(60, sync_scroll)
+
+        right = tk.Frame(win, bg=WHITE, highlightthickness=1,
+                         highlightbackground=GRP)
+        right.pack(side="left", fill="both", expand=True, padx=12, pady=12)
+        self.body = right
+
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.show(TOOL_ITEMS[0][0])
+        win.after(80, self._pump)
+
+    # ---------------------------------------------------------- 页面调度
+    def show(self, key):
+        page = self.pages.get(key)
+        if page is None:
+            page = getattr(self, "_page_" + key.replace("-", "_"))()
+            self.pages[key] = page
+        for k, p in self.pages.items():
+            if k != key:
+                p.pack_forget()
+        page.pack(fill="both", expand=True)
+        for k, b in self.nav.items():
+            b.set_kind("tab_on" if k == key else "tab_off")
+        if key == "remote":
+            # 页面第一次建好后设备可能才连上，每次切回来都重读一次型号/在线状态
+            try:
+                self._rv_sync()
+            except Exception:
+                pass
+        elif key == "keymap":
+            # 同理：设备可能是打开工具箱之后才连上的，切回来重读一次
+            try:
+                self._km_refresh()
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------- 通用构件
+    @staticmethod
+    def _head(p, title, desc):
+        tk.Label(p, text=title, bg=WHITE, fg=TEXT,
+                 font=(UI, 14, "bold")).pack(anchor="w", padx=22, pady=(20, 4))
+        tk.Label(p, text=desc, bg=WHITE, fg=SUB, font=FONT, justify="left",
+                 wraplength=640).pack(anchor="w", padx=22, pady=(0, 14))
+
+    @staticmethod
+    def _row(p):
+        f = tk.Frame(p, bg=WHITE)
+        f.pack(fill="x", padx=22, pady=(0, 10))
+        return f
+
+    def _out(self, p, key, height=12):
+        box = tk.Frame(p, bg=WHITE)
+        box.pack(fill="both", expand=True, padx=22, pady=(8, 18))
+        t = tk.Text(box, height=height, wrap="none", font=MONO, bg="#1E1F22",
+                    fg="#D6D9DE", insertbackground="#D6D9DE", bd=0,
+                    padx=10, pady=8, highlightthickness=0, state="disabled")
+        sb = ttk.Scrollbar(box, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.outs[key] = t
+        return t
+
+    @staticmethod
+    def _set_text(w, text):
+        if w is None:
+            return
+        try:
+            w.configure(state="normal")
+            w.delete("1.0", "end")
+            w.insert("end", text)
+            w.configure(state="disabled")
+            w.see("1.0")
+        except tk.TclError:
+            pass
+
+    def _safe_call(self, fn):
+        """后台线程不能直接碰 Tk，统一投递到队列由主线程执行"""
+        try:
+            self._q.put(("call", fn))
+        except Exception:
+            pass
+
+    def _pump(self):
+        try:
+            while True:
+                _kind, payload = self._q.get_nowait()
+                payload()
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            self.win.after(80, self._pump)
+        except tk.TclError:
+            pass
+
+    def exec_api(self, key, name, params, fmt, busy="执行中…"):
+        """后台跑一条 API，结果格式化后写进该页输出区"""
+        self._set_text(self.outs.get(key), busy)
+
+        def job():
+            try:
+                r = self.app._api(name, params)
+                text = fmt(r) if callable(fmt) else str(r)
+            except Exception as e:
+                text = "失败：%s" % e
+            self._safe_call(lambda: self._set_text(self.outs.get(key), text))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _pick_dir(self, var):
+        d = filedialog.askdirectory(parent=self.win, initialdir=var.get() or ".")
+        if d:
+            var.set(d)
+
+    # ---------------------------------------------------------- 1 大小核对
+    def _page_size_check(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "分区大小核对",
+                   "把设备上每个分区的实际字节数与本地备份逐项比对。压缩包读的是 gzip "
+                   "里记录的解压后大小，能把「备份被截断」直接抓出来。")
+        r = self._row(p)
+        tk.Label(r, text="备份目录", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        v = tk.StringVar(value=self.app.out_dir.get())
+        ttk.Entry(r, textvariable=v, width=50).pack(side="left", padx=8, ipady=1)
+        RoundedButton(r, "浏览", kind="outline", height=34, width=76, surface=WHITE,
+                      command=lambda: self._pick_dir(v)).pack(side="left")
+        RoundedButton(r, "开始核对", kind="primary", height=34, width=104,
+                      surface=WHITE,
+                      command=lambda: self.exec_api("size-check", "size-check",
+                                                    {"out": v.get()},
+                                                    self._fmt_size_check)).pack(
+            side="left", padx=(10, 0))
+        self._out(p, "size-check")
+        return p
+
+    @staticmethod
+    def _fmt_size_check(r):
+        head = "%-18s %12s %12s  %s" % ("分区", "设备", "备份", "结论")
+        lines = [head, "-" * 64]
+        for row in r.get("rows", []):
+            dev, bak = row.get("dev_size"), row.get("backup_size")
+            if not row.get("backup"):
+                tail = "未备份"
+            elif row.get("ok") is True:
+                tail = "一致"
+            elif row.get("ok") is False:
+                tail = "不一致！"
+            else:
+                tail = "无法比对"
+            lines.append("%-18s %12s %12s  %s" % (
+                row["name"],
+                stb_api.human(dev) if dev else "-",
+                stb_api.human(bak) if bak else "-",
+                tail))
+        lines.append("-" * 64)
+        lines.append("分区 %d 个，已备份 %d 个，大小不符 %d 个"
+                     % (r.get("count", 0), r.get("backup_count", 0),
+                        r.get("mismatch", 0)))
+        if r.get("note"):
+            lines.append(r["note"])
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 2 系统可写
+    def _page_remount(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "系统可写",
+                   "先提权再重新挂载，让 / 与 /system 变成可写——替换开机动画、"
+                   "删预装 apk、改 build.prop 都要先过这一关。"
+                   "Android 7 以上若启用 dm-verity，需另行 disable-verity 后重启。")
+        r = self._row(p)
+        RoundedButton(r, "设为可写", kind="primary", height=34, width=112,
+                      surface=WHITE,
+                      command=lambda: self.exec_api("remount", "remount", {},
+                                                    self._fmt_remount)).pack(side="left")
+        self._out(p, "remount", height=10)
+        return p
+
+    @staticmethod
+    def _fmt_remount(r):
+        names = {"/": "根", "/system": "系统", "/vendor": "厂商",
+                 "/odm": "ODM", "/oem": "OEM", "/data": "数据", "/cache": "缓存"}
+        lines = ["挂载点状态："]
+        for mnt, state in sorted((r.get("mounts") or {}).items()):
+            lines.append("  %-9s %-6s %s" % (mnt, state,
+                                             "可写" if state == "rw" else "只读"))
+        lines.append("")
+        lines.append("结果：%s" % ("已可写" if r.get("ok") else "仍为只读"))
+        if r.get("note"):
+            lines.append(r["note"])
+        lines.append("")
+        for st in r.get("steps", []):
+            if st.get("out"):
+                lines.append("$ %s\n  %s" % (st["cmd"], st["out"]))
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 3 ADB 端口
+    def _page_adb_port(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "固化 ADB 端口",
+                   "把端口写进 persist 属性并重启 adbd，盒子重启后依然能直接连上，"
+                   "不用再开机重新开调试。注意：如果当前走的是网络 ADB，执行后连接会立刻断开。")
+        r = self._row(p)
+        tk.Label(r, text="端口", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        v = tk.StringVar(value="5555")
+        ttk.Entry(r, textvariable=v, width=10).pack(side="left", padx=8, ipady=1)
+        RoundedButton(r, "写入并重启 adbd", kind="primary", height=34, width=150,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "adb-port", "adb-port", {"port": v.get().strip()},
+                          self._fmt_adb_port)).pack(side="left")
+        self._out(p, "adb-port", height=9)
+        return p
+
+    @staticmethod
+    def _fmt_adb_port(r):
+        lines = ["目标端口：%s" % r.get("port"),
+                 "当前生效：%s" % (r.get("current") or "（空）"),
+                 "结果：%s" % ("已固化" if r.get("ok") else "未生效")]
+        if r.get("note"):
+            lines += ["", r["note"]]
+        lines.append("")
+        for st in r.get("steps", []):
+            lines.append("$ %s%s" % (st["cmd"], ("  → " + st["out"]) if st.get("out") else ""))
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 4 应用管理
+    def _page_apps(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "应用管理",
+                   "全部应用一览（版本、大小、启用状态）。卸载走 pm uninstall --user 0，"
+                   "随时能恢复，不动机型系统分区。")
+        r0 = self._row(p)
+        tk.Label(r0, text="搜索", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.app_query = tk.StringVar()
+        e = ttk.Entry(r0, textvariable=self.app_query, width=24, font=FONT)
+        e.pack(side="left", padx=8, ipady=1)
+        e.bind("<KeyRelease>", lambda ev: self._render_apps())
+        RoundedButton(r0, "刷新列表", kind="primary", height=32, width=96,
+                      surface=WHITE,
+                      command=self._load_apps).pack(side="left", padx=(10, 0))
+        self.app_count = tk.Label(r0, text="", bg=WHITE, fg=MUTED, font=FONT_S)
+        self.app_count.pack(side="left", padx=12)
+
+        r1 = self._row(p)
+        self.app_filter = tk.StringVar(value="all")
+        self.app_fbtns = {}
+        for label, val in (("全部", "all"), ("系统", "system"), ("用户", "third"),
+                           ("已启用", "enabled"), ("已禁用", "disabled")):
+            b = RoundedButton(r1, label, kind="tab_on" if val == "all" else "tab_off",
+                              height=30, width=72, surface=WHITE,
+                              command=lambda v=val: self._app_filter_set(v))
+            b.pack(side="left", padx=(0, 6))
+            self.app_fbtns[val] = b
+
+        box = tk.Frame(p, bg=WHITE)
+        box.pack(fill="both", expand=True, padx=22, pady=(0, 6))
+        tv = ttk.Treeview(box, columns=("pkg", "ver", "size", "type", "state"),
+                          show="headings", selectmode="extended", height=9)
+        for key, title, width, anchor, stretch in (
+                ("pkg", "应用包名", 250, "w", True),
+                ("ver", "版本", 150, "w", False),
+                ("size", "大小", 80, "e", False),
+                ("type", "类型", 56, "center", False),
+                ("state", "状态", 60, "center", False)):
+            tv.heading(key, text=title)
+            tv.column(key, width=width, anchor=anchor, stretch=stretch)
+        sb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tv.bind("<Delete>", lambda ev: self._app_act("remove"))
+        self.tv_apps = tv
+        self.app_all = []
+
+        r2 = self._row(p)
+        RoundedButton(r2, "卸载", kind="pink", height=32, width=76, surface=WHITE,
+                      command=lambda: self._app_act("remove")).pack(side="left")
+        RoundedButton(r2, "恢复", kind="outline", height=32, width=72, surface=WHITE,
+                      command=lambda: self._app_act("restore")).pack(side="left", padx=6)
+        RoundedButton(r2, "禁用", kind="outline", height=32, width=72, surface=WHITE,
+                      command=lambda: self._app_act("disable")).pack(side="left")
+        RoundedButton(r2, "启用", kind="outline", height=32, width=72, surface=WHITE,
+                      command=lambda: self._app_act("enable")).pack(side="left", padx=6)
+        self.app_status = tk.Label(r2, text="", bg=WHITE, fg=MUTED, font=FONT_S)
+        self.app_status.pack(side="left", padx=10)
+        self._load_apps()
+        return p
+
+    def _load_apps(self):
+        try:
+            self.app_status.configure(text="读取中…（约需几秒）")
+        except tk.TclError:
+            return
+
+        def done(r, err):
+            if err:
+                self.app_status.configure(text="读取失败：" + err)
+                return
+            self.app_all = r.get("apps", [])
+            self._render_apps()
+        self._bg("app-list", {}, done)
+
+    def _app_filter_set(self, val):
+        self.app_filter.set(val)
+        for k, b in self.app_fbtns.items():
+            b.set_kind("tab_on" if k == val else "tab_off")
+        self._render_apps()
+
+    def _render_apps(self):
+        q = self.app_query.get().strip().lower()
+        f = self.app_filter.get()
+        tv = self.tv_apps
+        tv.delete(*tv.get_children())
+        shown = 0
+        for a in self.app_all:
+            if q and q not in a["pkg"].lower():
+                continue
+            if f == "system" and not a["system"]:
+                continue
+            if f == "third" and a["system"]:
+                continue
+            if f == "enabled" and not a["enabled"]:
+                continue
+            if f == "disabled" and a["enabled"]:
+                continue
+            tv.insert("", "end", iid=a["pkg"], values=(
+                a["pkg"], a["version"] or "?",
+                stb_api.human(a["size"] or 0),
+                "系统" if a["system"] else "用户",
+                "启用" if a["enabled"] else "已禁用"))
+            shown += 1
+        try:
+            self.app_count.configure(text="显示 %d / %d" % (shown, len(self.app_all)))
+        except tk.TclError:
+            pass
+
+    def _app_act(self, action):
+        pkgs = list(self.tv_apps.selection())
+        if not pkgs:
+            messagebox.showinfo("提示", "先在列表里选中要操作的应用", parent=self.win)
+            return
+        names = {"remove": "卸载", "restore": "恢复",
+                 "disable": "禁用", "enable": "启用"}
+        if action in ("remove", "disable"):
+            preview = "\n".join(pkgs[:12]) + ("\n…" if len(pkgs) > 12 else "")
+            if not messagebox.askyesno(
+                    "确认%s" % names[action],
+                    "要%s这 %d 个应用吗？\n\n%s" % (names[action], len(pkgs), preview),
+                    parent=self.win):
+                return
+        self.app_status.configure(text="%s中…" % names[action])
+
+        def done(r, err):
+            if err:
+                self.app_status.configure(text="%s失败：%s" % (names[action], err))
+                return
+            self.app_status.configure(text="%s：成功 %d / 共 %d"
+                                      % (names[action], r.get("done", 0),
+                                         r.get("total", 0)))
+            self._load_apps()
+        self._bg("app-action", {"pkgs": pkgs, "action": action}, done)
+
+    # ---------------------------------------------------------- 5 进程管理
+    def _page_procs(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "进程管理",
+                   "看进程占用（来源 ps 与 /proc），结束卡死的进程；结束系统进程可能让盒子重启。")
+        rs = self._row(p)
+        self.proc_stats = {}
+        cells = {}
+        for key, title in (("cpu", "CPU 使用率"), ("mem", "内存使用率"),
+                           ("total", "总内存"), ("temp", "CPU 温度")):
+            cell = tk.Frame(rs, bg=WHITE)
+            cell.pack(side="left", padx=(0, 30))
+            cells[key] = cell
+            tk.Label(cell, text=title, bg=WHITE, fg=MUTED,
+                     font=FONT_S).pack(anchor="w")
+            v = tk.Label(cell, text="—", bg=WHITE, fg=TEXT, font=(UI, 13, "bold"))
+            v.pack(anchor="w")
+            self.proc_stats[key] = v
+        # 温度标出来源：机顶盒上常只有一个温度节点，标了才不会跟别的工具对不上时被当成读错
+        self.proc_temp_src = tk.Label(cells["temp"], text="", bg=WHITE, fg=MUTED,
+                                      font=(UI, 8))
+        self.proc_temp_src.pack(anchor="w")
+
+        r0 = self._row(p)
+        tk.Label(r0, text="搜索", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.proc_query = tk.StringVar()
+        e = ttk.Entry(r0, textvariable=self.proc_query, width=24, font=FONT)
+        e.pack(side="left", padx=8, ipady=1)
+        e.bind("<KeyRelease>", lambda ev: self._render_procs())
+        RoundedButton(r0, "刷新", kind="primary", height=32, width=80, surface=WHITE,
+                      command=self._load_procs).pack(side="left", padx=(10, 0))
+        self.proc_count = tk.Label(r0, text="", bg=WHITE, fg=MUTED, font=FONT_S)
+        self.proc_count.pack(side="left", padx=12)
+
+        box = tk.Frame(p, bg=WHITE)
+        box.pack(fill="both", expand=True, padx=22, pady=(0, 6))
+        tv = ttk.Treeview(box, columns=("name", "pid", "user", "mem"),
+                          show="headings", selectmode="extended", height=9)
+        for key, title, width, anchor, stretch in (
+                ("name", "进程", 330, "w", True),
+                ("pid", "PID", 80, "e", False),
+                ("user", "用户", 100, "w", False),
+                ("mem", "内存", 100, "e", False)):
+            tv.heading(key, text=title)
+            tv.column(key, width=width, anchor=anchor, stretch=stretch)
+        sb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tv_procs = tv
+        self.proc_all = []
+
+        r2 = self._row(p)
+        RoundedButton(r2, "结束进程", kind="pink", height=32, width=96,
+                      surface=WHITE, command=self._proc_kill).pack(side="left")
+        self.proc_status = tk.Label(r2, text="", bg=WHITE, fg=MUTED, font=FONT_S)
+        self.proc_status.pack(side="left", padx=10)
+        self._load_procs()
+        return p
+
+    def _load_procs(self):
+        try:
+            self.proc_status.configure(text="读取中…")
+        except tk.TclError:
+            return
+
+        def done(r, err):
+            if err:
+                self.proc_status.configure(text="读取失败：" + err)
+                return
+            self.proc_all = r.get("procs", [])
+            cpu = r.get("cpu")
+            mem = r.get("mem") or {}
+            temp = r.get("temp")
+            self.proc_stats["cpu"].configure(
+                text="—" if cpu is None else "%.1f%%" % cpu)
+            self.proc_stats["mem"].configure(
+                text="%.1f%%" % (mem.get("percent") or 0))
+            self.proc_stats["total"].configure(
+                text=stb_api.human(mem.get("total_kb", 0) * 1024))
+            self.proc_stats["temp"].configure(
+                text="不可读" if temp is None else "%.1f°C" % temp)
+            src = (r.get("temp_src") or "")
+            if not src:
+                note = "没找到温度节点"
+            elif src.startswith("hisi"):
+                note = "来源：海思 Tsensor"
+            elif src.startswith("thermal:"):
+                note = "来源：" + src.split(":", 1)[1]
+            elif src.startswith("hwmon:"):
+                note = "来源：hwmon/" + src.split(":", 1)[1]
+            else:
+                note = "来源：" + src
+            self.proc_temp_src.configure(text=note)
+            self._render_procs()
+        self._bg("proc-list", {}, done)
+
+    def _render_procs(self):
+        q = self.proc_query.get().strip().lower()
+        tv = self.tv_procs
+        tv.delete(*tv.get_children())
+        shown = 0
+        for x in self.proc_all:
+            if q and q not in x["name"].lower():
+                continue
+            tv.insert("", "end", iid=str(x["pid"]), values=(
+                x["name"], x["pid"], x["user"],
+                stb_api.human((x["mem_kb"] or 0) * 1024)))
+            shown += 1
+        try:
+            self.proc_count.configure(text="显示 %d / %d" % (shown, len(self.proc_all)))
+        except tk.TclError:
+            pass
+
+    def _proc_kill(self):
+        pids = list(self.tv_procs.selection())
+        if not pids:
+            messagebox.showinfo("提示", "先在列表里选中要结束的进程", parent=self.win)
+            return
+        if not messagebox.askyesno(
+                "确认结束",
+                "要结束这 %d 个进程吗？\n\n%s\n\n"
+                "结束系统关键进程可能导致盒子重启或黑屏。" %
+                (len(pids), "、".join(pids[:10]) + ("…" if len(pids) > 10 else "")),
+                parent=self.win):
+            return
+        self.proc_status.configure(text="结束中…")
+
+        def done(r, err):
+            if err:
+                self.proc_status.configure(text="失败：" + err)
+                return
+            self.proc_status.configure(text="已结束 %d / 共 %d"
+                                       % (r.get("done", 0), r.get("count", 0)))
+            self._load_procs()
+        self._bg("proc-kill", {"pids": [int(x) for x in pids]}, done)
+
+    # ------------------------------------------------------- 16 遥控键值
+    def _page_keymap(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        # 标题行右侧放状态文字：那一片本来空着，比挤在按钮后面宽松
+        hr = tk.Frame(p, bg=WHITE)
+        hr.pack(fill="x", padx=22, pady=(20, 4))
+        tk.Label(hr, text="遥控键值", bg=WHITE, fg=TEXT,
+                 font=(UI, 14, "bold")).pack(side="left")
+        self.km_status = tk.Label(hr, text="", bg=WHITE, fg=MUTED, font=FONT_S,
+                                  anchor="e", justify="right")
+        self.km_status.pack(side="right")
+        tk.Label(p, text="按盒子遥控器上的键，抓出它上报的扫描码；再把某个扫描码改绑成别的功能键。"
+                         "改完要重启盒子才会生效。",
+                 bg=WHITE, fg=SUB, font=FONT, justify="left",
+                 wraplength=640).pack(anchor="w", padx=22, pady=(0, 14))
+
+        self._km_devs = {}
+        self._km_files = []
+        self._km_current = ""
+        self._km_busy = False
+
+        # ---- 采集
+        r0 = self._row(p)
+        tk.Label(r0, text="采集设备", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.km_device = tk.StringVar()
+        self.km_dev_box = ttk.Combobox(r0, textvariable=self.km_device, width=24,
+                                       font=FONT, state="readonly")
+        self.km_dev_box.pack(side="left", padx=8)
+        tk.Label(r0, text="时长", bg=WHITE, fg=TEXT, font=FONT).pack(side="left",
+                                                                 padx=(10, 0))
+        self.km_secs = tk.StringVar(value="20")
+        ttk.Spinbox(r0, from_=5, to=120, textvariable=self.km_secs, width=5,
+                    font=FONT).pack(side="left", padx=6)
+        tk.Label(r0, text="秒", bg=WHITE, fg=MUTED, font=FONT_S).pack(side="left")
+        self.km_cap_btn = RoundedButton(r0, "开始采集", kind="primary", height=32,
+                                        width=96, surface=WHITE,
+                                        command=self._km_capture)
+        self.km_cap_btn.pack(side="left", padx=(12, 0))
+
+        # ---- 采集结果
+        box = tk.Frame(p, bg=WHITE)
+        box.pack(fill="both", expand=True, padx=22, pady=(6, 6))
+        tv = ttk.Treeview(box, columns=("code", "hex", "linux", "android", "times"),
+                          show="headings", height=7, selectmode="browse")
+        for key, title, width, anchor, stretch in (
+                ("code", "扫描码", 76, "e", False),
+                ("hex", "十六进制", 84, "e", False),
+                ("linux", "内核键名", 186, "w", True),
+                ("android", "当前映射为", 168, "w", True),
+                ("times", "按键次数", 80, "e", False)):
+            tv.heading(key, text=title)
+            tv.column(key, width=width, minwidth=width, anchor=anchor, stretch=stretch)
+        sb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tv.bind("<<TreeviewSelect>>", lambda e: self._km_pick())
+        self.tv_keys = tv
+
+        # ---- 改键
+        r1 = self._row(p)
+        tk.Label(r1, text="改键", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        tk.Label(r1, text="扫描码", bg=WHITE, fg=MUTED,
+                 font=FONT_S).pack(side="left", padx=(10, 4))
+        self.km_code = tk.StringVar()
+        ttk.Entry(r1, textvariable=self.km_code, width=8,
+                  font=FONT).pack(side="left", ipady=1)
+        tk.Label(r1, text="改成", bg=WHITE, fg=MUTED,
+                 font=FONT_S).pack(side="left", padx=(10, 4))
+        self.km_target = tk.StringVar()
+        ttk.Combobox(r1, textvariable=self.km_target, width=15, font=FONT,
+                     values=KM_KEYS).pack(side="left")
+        RoundedButton(r1, "预览", kind="outline", height=30, width=58, surface=WHITE,
+                      command=lambda: self._km_do("preview")).pack(side="left",
+                                                                  padx=(12, 0))
+        RoundedButton(r1, "写入并备份", kind="primary", height=30, width=100,
+                      surface=WHITE,
+                      command=lambda: self._km_do("write")).pack(side="left", padx=(8, 0))
+
+        r2 = self._row(p)
+        tk.Label(r2, text="当前文件", bg=WHITE, fg=MUTED,
+                 font=FONT_S).pack(side="left")
+        self.km_file = tk.Label(r2, text="—", bg=WHITE, fg=LINK_BLUE, font=FONT_S)
+        self.km_file.pack(side="left", padx=(6, 0))
+        RoundedButton(r2, "删除映射", kind="pink", height=26, width=82, surface=WHITE,
+                      command=lambda: self._km_do("remove")).pack(side="left",
+                                                                  padx=(12, 0))
+        RoundedButton(r2, "还原备份", kind="link", height=26, width=82, surface=WHITE,
+                      command=self._km_restore).pack(side="left", padx=(6, 0))
+
+        # ---- 使用说明（页面内只放要点，完整版走弹窗，免得挤掉表格）
+        r3 = self._row(p)
+        tk.Label(r3, text="使用说明", bg=WHITE, fg=TEXT,
+                 font=(UI, 10, "bold")).pack(side="left")
+        RoundedButton(r3, "完整说明", kind="link", height=26, width=82, surface=WHITE,
+                      command=self._km_help).pack(side="left", padx=(12, 0))
+
+        wrap = tk.Frame(p, bg="#FBFBFC", highlightthickness=1,
+                        highlightbackground="#ECEDF0")
+        wrap.pack(fill="x", padx=22, pady=(0, 16))
+        tip = tk.Text(wrap, height=6, wrap="char", font=FONT_S, bg="#FBFBFC",
+                      fg="#4B4F55", bd=0, padx=12, pady=10, relief="flat",
+                      highlightthickness=0)
+        tip.tag_configure("h", foreground=TEXT, font=(UI, 9, "bold"))
+        for chunk, tag in (
+                ("一、采集  ", "h"),
+                ("点「开始采集」，在倒计时内把遥控器上想查的键都按一遍。表格最左「扫描码」是这颗键的"
+                 "真正身份，右边「当前映射为」是系统现在把它当成什么键。\n", None),
+                ("二、改键  ", "h"),
+                ("点表格里的一行 → 扫描码自动填好 →「改成」挑目标功能 → 先「预览」→ 再「写入并备份」。"
+                 "原文件会自动备份，改错了点「还原备份」。\n", None),
+                ("三、生效  ", "h"),
+                ("改完必须重启盒子，键位表才会重新加载。\n", None),
+                ("更详细的做法与常见问题见右上「完整说明」。", "h"),
+        ):
+            tip.insert("end", chunk, tag)
+        tip.configure(state="disabled")
+        tip.pack(side="left", fill="both", expand=True)
+
+        return p
+
+    def _km_help(self):
+        """完整使用说明：独立窗口，内容比页面内的摘要详细"""
+        w = tk.Toplevel(self.win)
+        w.title("遥控键值 · 使用说明")
+        w.minsize(560, 460)
+        _place_center(w, self.win, 620, 560)
+        w.configure(bg=WHITE)
+        w.transient(self.win)
+
+        tk.Label(w, text="遥控键值：采集与替换", bg=WHITE, fg=TEXT,
+                 font=(UI, 14, "bold")).pack(anchor="w", padx=22, pady=(18, 2))
+        tk.Label(w, text="遥控器上的每一颗键，在系统里都有一个「扫描码」；"
+                         "系统再按 .kl 键布局文件把它翻译成具体功能。",
+                 bg=WHITE, fg=SUB, font=FONT, justify="left",
+                 wraplength=560).pack(anchor="w", padx=22, pady=(0, 12))
+
+        # 按钮先占住底部，否则文本框按请求高度把按钮顶出窗口
+        RoundedButton(w, "知道了", kind="primary", height=34, width=96, surface=WHITE,
+                      command=w.destroy).pack(side="bottom", pady=(10, 18))
+
+        body = tk.Frame(w, bg=WHITE)
+        body.pack(fill="both", expand=True, padx=22)
+        t = tk.Text(body, wrap="char", font=FONT, bg=WHITE, fg="#3C4046", bd=0,
+                    padx=0, pady=0, relief="flat", highlightthickness=0, height=9)
+        sb = ttk.Scrollbar(body, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        t.tag_configure("h", foreground=TEXT, font=(UI, 11, "bold"), spacing1=10,
+                        spacing3=4)
+        t.tag_configure("warn", foreground="#C0392B")
+
+        for chunk, tag in (
+                ("一、先采集：看看每颗键到底是什么\n", "h"),
+                ("1. 「采集设备」选遥控器那台（名字一般带 keyboard，机顶盒上通常是 event0）。\n"
+                 "2. 「时长」默认 20 秒，点「开始采集」，然后在这段时间内把想查的键依次按一遍。\n"
+                 "3. 按完等倒计时结束，表格里会出现你按过的每一颗键：\n"
+                 "   · 扫描码：这颗键上报的原始编号，也是改键时要填的数字；\n"
+                 "   · 内核键名：扫描码在系统内核里的名字，例如 KEY_HOMEPAGE；\n"
+                 "   · 当前映射为：系统目前把它当作哪个功能键，显示「（未映射）」表示这颗键还没人管；\n"
+                 "   · 按键次数：同一次采集里按了几下。\n"
+                 "4. 同一个扫描码按多次只会占一行，次数累加 —— 方便确认自己按的是不是同一颗键。\n", None),
+
+                ("二、再改键：把某个扫描码换个功能\n", "h"),
+                ("1. 在表格里点中那一行，扫描码会自动填到「改键 → 扫描码」。也可以手动输入，"
+                 "支持十进制（172）或十六进制（0xac）。\n"
+                 "2. 「改成」里挑一个目标功能键。列表里没有的也能直接手输，例如 "
+                 "MEDIA_PLAY_PAUSE、CHANNEL_UP、PROG_RED。\n"
+                 "3. 先点「预览」：会弹窗显示「改前这一行」和「改后这一行」，此时文件一个字都没动。\n"
+                 "4. 确认无误再点「写入并备份」。写入前会先把原文件备份到盒子的 "
+                 "/sdcard/.stb_keylayout/，文件名带时间戳。\n"
+                 "5. 想彻底去掉某颗键的映射，就用「删除映射」，它会删掉对应那一整行。\n", None),
+
+                ("三、改完要重启\n", "h"),
+                ("键布局表只在系统启动时（以及输入设备热插拔时）加载。改完必须重启盒子，"
+                 "新的键位才会生效。重启前界面上的映射显示已经变了，但按键行为还是旧的，这是正常的。\n", None),
+
+                ("四、改错了怎么退回去\n", "h"),
+                ("点「还原备份」，会用这个文件最近一次的备份覆盖回去。备份按时间戳排列，"
+                 "默认取最新那份 —— 也就是撤销你最近一次改动。还原之后同样要重启才生效。\n", None),
+
+                ("五、几种常见用法\n", "h"),
+                ("· 遥控器某颗键按了没反应：采集它。如果「当前映射为」是「（未映射）」，"
+                 "说明系统不认识这颗键，给它绑一个功能即可（例如 DPAD_CENTER 或 BACK）。\n"
+                 "· 两颗键位置不顺手：采集两颗键分别记下扫描码，然后把 A 的扫描码改成 B 的键名、"
+                 "B 的扫描码改成 A 的键名，等于对调。\n"
+                 "· 想把某颗键变成「返回」：扫描码不用动，把目标改成 BACK 即可。\n"
+                 "· 原厂把某个键绑成了用不上的功能（比如购物、游戏大厅）：直接改绑成 HOME 或 MENU。\n", None),
+
+                ("六、写不进去怎么办\n", "h"),
+                ("· 需要 root，并且 /system 要挂成可写。先到「工具箱 → 系统可写」执行一次，再回来重试。\n"
+                 "· Android 7 以上如果启用了 dm-verity，光改文件不够，还要先关闭校验（本工具不做这步，"
+                 "需要你自己处理），否则重启会被还原或起不来。\n"
+                 "· 写入成功后，工具会重新读一遍文件核对，核对不上会直接报错并指出备份位置，"
+                 "不会出现「显示成功其实没写进去」。\n", "warn"),
+
+                ("七、采集不到按键时\n", "h"),
+                ("· 先确认下拉里选的是遥控器对应的设备，别选成鼠标（Hi mouse / Optical Mouse）。\n"
+                 "· 按键时盒子屏幕上要有反应（能选中、能跳转），否则说明这颗键根本没被 Android 收到，"
+                 "不是本工具的问题。\n"
+                 "· 部分老盒子的遥控走红外直连、由厂商私有服务处理，不经过 Android 输入子系统，"
+                 "这种情况 getevent 抓不到，也就无法用本功能改键。\n", "warn"),
+        ):
+            t.insert("end", chunk, tag)
+        t.configure(state="disabled")
+
+    def _km_refresh(self):
+        """读输入设备清单与当前键布局文件"""
+        try:
+            self.km_status.configure(text="读取设备…")
+        except tk.TclError:
+            return
+
+        def done(r, err):
+            if err:
+                self.km_status.configure(text="读取失败：" + err)
+                return
+            devs, labels = {}, []
+            for d in (r.get("devices") or []):
+                path = d.get("path") or ""
+                if not path:
+                    continue
+                lbl = "%s  %s" % (path.rsplit("/", 1)[-1], d.get("name") or "")
+                lbl = lbl.strip()
+                labels.append(lbl)
+                devs[lbl] = path
+            self._km_devs = devs
+            self.km_dev_box.configure(values=labels)
+
+            active = r.get("active") or {}
+            pick = ""
+            for lbl, path in devs.items():       # 优先选当前生效遥控器那份
+                if path in active:
+                    pick = lbl
+                    break
+            if not pick and labels:
+                pick = labels[0]
+            if pick:
+                self.km_device.set(pick)
+
+            self._km_files = [f["name"] for f in (r.get("files") or [])]
+            cur = ""
+            chosen = devs.get(self.km_device.get())
+            if chosen and chosen in active:
+                cur = active[chosen]
+            if not cur and active:
+                cur = list(active.values())[0]
+            self._km_current = cur
+            self.km_file.configure(text=cur or "没识别到当前键布局文件")
+            self.km_status.configure(
+                text="就绪 · %d 个键布局文件" % len(self._km_files))
+        self._bg("keymap-list", {}, done)
+
+    def _km_capture(self):
+        if self._km_busy:
+            messagebox.showinfo("提示", "正在采集，等这一轮结束再点", parent=self.win)
+            return
+        try:
+            secs = max(5, min(int(self.km_secs.get() or 20), 120))
+        except ValueError:
+            secs = 20
+        self.km_secs.set(str(secs))
+        self._km_busy = True
+        try:
+            self.km_cap_btn.set_state("disabled")
+            self.km_cap_btn.set_text("采集中…")
+        except Exception:
+            pass
+        self.km_status.configure(text="采集中…请在 %d 秒内按遥控器" % secs)
+
+        params = {"seconds": secs}
+        dev = getattr(self, "_km_devs", {}).get(self.km_device.get())
+        if dev:
+            params["device"] = dev
+
+        def done(r, err):
+            self._km_busy = False
+            try:
+                self.km_cap_btn.set_state("normal")
+                self.km_cap_btn.set_text("开始采集")
+            except Exception:
+                pass
+            if err:
+                self.km_status.configure(text="采集失败：" + err)
+                return
+            keys = r.get("keys") or []
+            tv = self.tv_keys
+            tv.delete(*tv.get_children())
+            for k in keys:
+                tv.insert("", "end", iid=str(k["code"]), values=(
+                    k["code"], k["hex"], k["linux"],
+                    k["android"] or "（未映射）", k["count"]))
+            if keys:
+                self.km_status.configure(
+                    text="采到 %d 个键 · %s" % (len(keys), r.get("device_name")
+                                              or r.get("device") or ""))
+            else:
+                self.km_status.configure(
+                    text="一个键都没收到：确认选的是遥控器那台设备，且按键时盒子有反应")
+        self._bg("keycap", params, done)
+
+    def _km_pick(self):
+        sel = self.tv_keys.selection()
+        if not sel:
+            return
+        code = sel[0]
+        self.km_code.set(code)
+        vals = self.tv_keys.item(code, "values")
+        if len(vals) > 3 and vals[3] and not str(vals[3]).startswith("（"):
+            self.km_target.set(str(vals[3]))
+
+    def _km_do(self, mode):
+        code = self.km_code.get().strip()
+        if not code:
+            messagebox.showinfo("提示", "先在上面的表格里选一个键，或手动填扫描码",
+                                parent=self.win)
+            return
+        params = {"code": code}
+        if self._km_current:
+            params["file"] = self._km_current
+
+        if mode == "preview":
+            params["dry_run"] = True
+        elif mode == "remove":
+            params["remove"] = True
+            if not messagebox.askyesno(
+                    "确认删除",
+                    "把扫描码 %s 的映射整行删掉？\n\n删掉后这颗键不再响应任何功能，"
+                    "原文件仍会备份。" % code, parent=self.win):
+                return
+        else:
+            target = self.km_target.get().strip()
+            if not target:
+                messagebox.showinfo("提示", "先在「改成」里选一个目标功能键",
+                                    parent=self.win)
+                return
+            params["key"] = target
+            if not messagebox.askyesno(
+                    "确认改键",
+                    "把扫描码 %s 改成 %s？\n\n原文件会先备份到盒子的 "
+                    "/sdcard/.stb_keylayout/。\n改完要重启盒子才生效。"
+                    % (code, target), parent=self.win):
+                return
+        self.km_status.configure(text="处理中…")
+
+        def done(r, err):
+            if err:
+                self.km_status.configure(text="失败：" + err)
+                return
+            if r.get("dry_run"):
+                messagebox.showinfo(
+                    "预览（未写入）",
+                    "文件：%s\n扫描码：%s（%s）\n\n改前：%s\n改后：%s\n\n"
+                    "确认无误再点「写入并备份」。"
+                    % (r.get("file"), r.get("code"), r.get("linux"),
+                       r.get("before") or "（原本没有这一行）",
+                       r.get("after") or "（整行删除）"),
+                    parent=self.win)
+                self.km_status.configure(text="预览完成，文件未改动")
+                return
+
+            new_val = r.get("android") or "（未映射）"
+            tv = self.tv_keys
+            if code in tv.get_children():
+                vals = list(tv.item(code, "values"))
+                vals[3] = new_val
+                tv.item(code, values=vals)
+            act = {"replace": "已改", "append": "已新增", "remove": "已删除"}.get(
+                r.get("action"), "已完成")
+            self.km_status.configure(
+                text="%s · 重启盒子后生效 · 备份 %s"
+                     % (act, (r.get("backup") or "").rsplit("/", 1)[-1] or "无"))
+        self._bg("keymap-set", params, done)
+
+    def _km_restore(self):
+        if not self._km_current:
+            messagebox.showinfo("提示", "还没识别到当前键布局文件，先点「开始采集」"
+                                        "或确认设备已连接", parent=self.win)
+            return
+        if not messagebox.askyesno(
+                "确认还原",
+                "用最近一次备份覆盖 %s？\n\n这会撤销这个文件上最近一次改动，"
+                "还原同样要重启才生效。" % self._km_current, parent=self.win):
+            return
+        self.km_status.configure(text="还原中…")
+
+        def done(r, err):
+            if err:
+                self.km_status.configure(text="还原失败：" + err)
+                return
+            self.km_status.configure(
+                text="已从 %s 还原（%d 个键）· 重启后生效"
+                     % ((r.get("from") or "").rsplit("/", 1)[-1], r.get("keys") or 0))
+        self._bg("keymap-restore", {"file": self._km_current}, done)
+
+    # ---------------------------------------------------------- 6 ADB 服务
+    def _page_adb_server(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "ADB 服务管理",
+                   "管理本机 adb server。停止或重启会让所有设备掉线，需要重新检测设备。")
+        warn = tk.Label(
+            p, bg="#FFF6E5", fg="#B7791F", font=FONT_B, justify="left",
+            wraplength=620, padx=14, pady=10,
+            text="⚠  这里的操作影响本机所有 adb 设备（不止这台盒子），请谨慎操作。")
+        warn.pack(fill="x", padx=22, pady=(0, 10))
+
+        specs = (("start", "启动服务", "start-server", "primary"),
+                 ("stop", "停止服务", "kill-server", "pink"),
+                 ("restart", "重启服务", "restart-server", "outline"),
+                 ("status", "服务状态", "check-server", "outline"))
+        for i in range(0, 4, 2):
+            row = self._row(p)
+            for act, title, sub, kind in specs[i:i + 2]:
+                cell = tk.Frame(row, bg=WHITE)
+                cell.pack(side="left", padx=(0, 14))
+                RoundedButton(cell, title, kind=kind, height=34, width=124,
+                              surface=WHITE,
+                              command=lambda a=act: self.exec_api(
+                                  "adbserver", "adb-server", {"action": a},
+                                  self._fmt_adb_server,
+                                  busy="执行中…")).pack(side="left")
+                tk.Label(cell, text=sub, bg=WHITE, fg=MUTED,
+                         font=FONT_S).pack(side="left", padx=(8, 0))
+        self._out(p, "adbserver", height=6)
+        self.exec_api("adbserver", "adb-server", {"action": "status"},
+                      self._fmt_adb_server, busy="查询中…")
+        return p
+
+    @staticmethod
+    def _fmt_adb_server(r):
+        names = {"start": "启动", "stop": "停止", "restart": "重启", "status": "状态"}
+        act = r.get("action")
+        lines = ["%s：%s" % (names.get(act, act), "成功" if r.get("ok") else "失败"),
+                 "服务状态：%s" % ("运行中" if r.get("alive") else "未运行")]
+        if act == "status":
+            if r.get("version"):
+                lines.append(r["version"])
+            dev = r.get("devices") or []
+            lines.append("在线设备 %d 台：" % len(dev))
+            for d in dev:
+                lines.append("  " + d)
+        else:
+            msg = (r.get("msg") or "").strip()
+            if msg:
+                lines.append(msg)
+            lines.append("")
+            lines.append("若设备掉了：回主界面点「检测设备」重连即可。")
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 7 虚拟遥控
+    def _page_remote(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "虚拟遥控",
+                   "点按钮等于按盒子遥控器；文字会直接输入到当前焦点框（搜片名、填地址用得上）。")
+
+        wrap = tk.Frame(p, bg=WHITE)
+        wrap.pack(fill="both", expand=True, padx=22, pady=(2, 16))
+
+        cv, box = self._rv_card(wrap, 300, 500)
+        cv.pack(side="left", anchor="n")
+        self._rv_pad(box)
+
+        side = tk.Frame(wrap, bg=WHITE)
+        side.pack(side="left", anchor="n", padx=(16, 0), fill="both", expand=True)
+        self._rv_device(side)
+        self._rv_text(side)
+        self._rv_log(side)
+        self._rv_sync()
+        return p
+
+    # ---------------- 遥控页构件
+    RV_CARD = "#F7F8FA"
+
+    def _rv_card(self, parent, w, h, radius=16, fill=None):
+        """圆角卡片：返回 (画布, 内容框)，内容框已铺满整张卡片"""
+        fill = fill or self.RV_CARD
+        cv = tk.Canvas(parent, width=w, height=h, bg=WHITE,
+                       highlightthickness=0, bd=0)
+        ph = _rr_photo(w, h, radius, fill, "#E9EAEE")
+        if ph is not None:
+            cv.create_image(0, 0, anchor="nw", image=ph)
+            cv.keep = ph
+        inner = tk.Frame(cv, bg=fill)
+        cv.create_window(0, 0, window=inner, anchor="nw", width=w, height=h)
+        return cv, inner
+
+    @staticmethod
+    def _rv_key(cv, cx, cy, w, h, cmd, glyph="", font=None, fill="#FFFFFF",
+                border="#E6E7EB", fg="#33363B", radius=None):
+        """在画布上画一个圆角（或圆形）按键，带 hover 手型与点击"""
+        tag = "rv%d" % (getattr(cv, "_rvn", 0) + 1)
+        cv._rvn = getattr(cv, "_rvn", 0) + 1
+        ph = _rr_photo(w, h, h // 2 if radius is None else radius, fill, border)
+        if ph is not None:
+            cv.create_image(cx, cy, anchor="center", image=ph, tags=(tag,))
+        if glyph:
+            cv.create_text(cx, cy, text=glyph, font=font or FONT_L, fill=fg,
+                           tags=(tag,))
+        cv.tag_bind(tag, "<Button-1>", lambda e: cmd())
+        cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+        cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
+        return tag
+
+    def _rv_pad(self, box):
+        """遥控器本体：电源 / 静音 / 圆形方向盘 / 返回主页菜单 / 音量 / 两个小圆
+
+        尺寸按 300x500 画：工具箱窗口只有 940x640，右侧交互区实际可用约 620 宽，
+        卡片再大就会被窗口右缘和下缘切掉（之前 556 高时音量键整个看不见）。
+        """
+        W, H = 300, 500
+        cv = tk.Canvas(box, width=W, height=H, bg=self.RV_CARD,
+                       highlightthickness=0, bd=0)
+        cv.pack()
+        CX, CY, R = W // 2, 190, 96
+        dark = "#565C6B"
+
+        # 圆形方向盘底盘
+        cv.create_oval(CX - R, CY - R, CX + R, CY + R, fill="#FFFFFF",
+                       outline="#E9EAEE")
+        cv.create_oval(CX - R + 3, CY - R + 3, CX + R - 3, CY + R - 3,
+                       fill="", outline="#F4F5F7")
+        # 四个方向三角
+        tris = {
+            "up": cv.create_polygon(CX, CY - 80, CX - 12, CY - 60, CX + 12, CY - 60,
+                                    fill=dark, outline=""),
+            "down": cv.create_polygon(CX, CY + 80, CX - 12, CY + 60, CX + 12, CY + 60,
+                                      fill=dark, outline=""),
+            "left": cv.create_polygon(CX - 80, CY, CX - 60, CY - 12, CX - 60, CY + 12,
+                                      fill=dark, outline=""),
+            "right": cv.create_polygon(CX + 80, CY, CX + 60, CY - 12, CX + 60, CY + 12,
+                                       fill=dark, outline=""),
+        }
+        # 中央 OK
+        cv.create_oval(CX - 38, CY - 38, CX + 38, CY + 38, fill="#D8E5FB",
+                       outline="#C6D8F6")
+        cv.create_text(CX, CY, text="OK", font=(UI, 14, "bold"), fill="#2C5A9E")
+
+        def region(e):
+            dx, dy = e.x - CX, e.y - CY
+            d = (dx * dx + dy * dy) ** 0.5
+            if d <= 38:
+                return "ok"
+            if d <= R:
+                if abs(dx) >= abs(dy):
+                    return "right" if dx > 0 else "left"
+                return "down" if dy > 0 else "up"
+            return ""
+
+        def on_move(e):
+            hit = region(e)
+            cv.configure(cursor="hand2" if hit else "")
+            for name, item in tris.items():
+                cv.itemconfigure(item, fill=BLUE if name == hit else dark)
+
+        cv.bind("<Motion>", on_move)
+        cv.bind("<Leave>", lambda e: on_move(type("E", (), {"x": 0, "y": 0})()))
+        cv.bind("<Button-1>", lambda e: self._send_key(region(e)) if region(e) else None)
+
+        # 顶部：电源（红圈 + 手绘电源符号）/ 静音
+        self._rv_key(cv, 68, 48, 42, 42, lambda: self._send_key("power"),
+                     fill="#FFFFFF", border="#F3D6D4")
+        cv.create_arc(57, 37, 79, 59, start=115, extent=310, style="arc",
+                      outline=RED, width=2)
+        cv.create_line(68, 35, 68, 48, fill=RED, width=2)
+        self._rv_key(cv, 232, 48, 42, 42, lambda: self._send_key("mute"),
+                     glyph="🔇", font=("Segoe UI Emoji", 11))
+
+        # 返回 / 主页 / 菜单
+        for cx, glyph, name in ((68, "←", "back"), (150, "⌂", "home"),
+                                (232, "≡", "menu")):
+            self._rv_key(cv, cx, 336, 58, 46, lambda n=name: self._send_key(n),
+                         glyph=glyph, font=(UI, 15), radius=13)
+
+        # 音量：左右两半，中间一条细缝（对齐参考图的摇摆键）
+        self._rv_key(cv, 114, 402, 84, 42, lambda: self._send_key("vol_down"),
+                     glyph="🔈", font=("Segoe UI Emoji", 10), radius=13)
+        self._rv_key(cv, 186, 402, 84, 42, lambda: self._send_key("vol_up"),
+                     glyph="🔊", font=("Segoe UI Emoji", 10), radius=13)
+        cv.create_line(150, 391, 150, 413, fill="#E6E7EB")
+
+        # 底部两个小圆：搜索 / 相机
+        self._rv_key(cv, 116, 456, 34, 34, lambda: self._send_key("search"),
+                     glyph="🔍", font=("Segoe UI Emoji", 9))
+        self._rv_key(cv, 184, 456, 34, 34, lambda: self._send_key("camera"),
+                     glyph="📷", font=("Segoe UI Emoji", 9))
+
+    def _rv_device(self, parent):
+        cv, box = self._rv_card(parent, 300, 106)
+        cv.pack(anchor="w")
+
+        ic = tk.Canvas(box, width=48, height=48, bg=self.RV_CARD,
+                       highlightthickness=0, bd=0)
+        ic.place(x=18, y=28)
+        ph = _rr_photo(48, 48, 15, "#E8F0FE", "#E8F0FE")
+        if ph is not None:
+            ic.create_image(0, 0, anchor="nw", image=ph)
+            ic.keep = ph
+        ic.create_text(24, 24, text="📺", font=("Segoe UI Emoji", 13))
+
+        info = tk.Frame(box, bg=self.RV_CARD)
+        info.place(x=78, y=20)
+        tk.Label(info, text="当前控制设备", bg=self.RV_CARD, fg=MUTED,
+                 font=FONT_S).pack(anchor="w")
+        line = tk.Frame(info, bg=self.RV_CARD)
+        line.pack(anchor="w", pady=(1, 0))
+        self.rv_model = tk.Label(line, text="—", bg=self.RV_CARD, fg=TEXT,
+                                 font=(UI, 15, "bold"))
+        self.rv_model.pack(side="left")
+        self.rv_badge = tk.Label(line, text="● 离线", bg=self.RV_CARD, fg=MUTED,
+                                 font=FONT_S)
+        self.rv_badge.pack(side="left", padx=(10, 0))
+        self.rv_serial = tk.Label(box, text="Serial: —", bg=self.RV_CARD, fg=MUTED,
+                                  font=FONT_S)
+        self.rv_serial.place(x=78, y=76)
+
+        RoundedButton(box, "刷新", kind="link", height=26, width=54,
+                      surface=self.RV_CARD, command=self._rv_sync).place(
+            x=300 - 54 - 14, y=18)
+
+    def _rv_text(self, parent):
+        cv, box = self._rv_card(parent, 300, 124)
+        cv.pack(anchor="w", pady=(12, 0))
+
+        ic = tk.Canvas(box, width=34, height=34, bg=self.RV_CARD,
+                       highlightthickness=0, bd=0)
+        ic.place(x=18, y=18)
+        ph = _rr_photo(34, 34, 10, "#FFF0DC", "#FFF0DC")
+        if ph is not None:
+            ic.create_image(0, 0, anchor="nw", image=ph)
+            ic.keep = ph
+        ic.create_text(17, 17, text="⌨", font=(UI, 12), fill=ORANGE)
+
+        tk.Label(box, text="快捷文本输入", bg=self.RV_CARD, fg=TEXT,
+                 font=FONT_LB).place(x=62, y=24)
+
+        self.remote_text = tk.StringVar()
+        ent = ttk.Entry(box, textvariable=self.remote_text, font=FONT)
+        ent.place(x=18, y=68, width=300 - 36 - 76, height=32)
+        ent.bind("<Return>", lambda e: self._send_text())
+        RoundedButton(box, "发送", kind="orange", height=32, width=68,
+                      surface=self.RV_CARD,
+                      command=self._send_text).place(x=300 - 18 - 68, y=68)
+
+    def _rv_log(self, parent):
+        cv, box = self._rv_card(parent, 300, 236)
+        cv.pack(anchor="w", pady=(12, 0))
+        tk.Label(box, text="操作记录", bg=self.RV_CARD, fg=MUTED,
+                 font=FONT_S).place(x=18, y=12)
+        t = tk.Text(box, height=6, wrap="word", font=MONO, bg=WHITE, fg="#5F6368",
+                    bd=0, padx=10, pady=8, highlightthickness=1,
+                    highlightbackground="#ECEDF0", state="disabled")
+        t.place(x=18, y=36, width=300 - 36, height=236 - 36 - 14)
+        self.outs["remote"] = t
+        self.rv_tip = t
+
+    def _rv_sync(self):
+        """刷新「当前控制设备」卡片上的型号 / 在线状态 / 串号"""
+        try:
+            serial = self.app.adb_serial or ""
+            info = getattr(self.app, "dev_info", None) or {}
+            online = bool(serial) and (stb_api.adb_device_map() or {}).get(serial, "") == "device"
+            self.rv_model.configure(text=info.get("model") or "未连接盒子")
+            self.rv_badge.configure(text="● 在线" if online else "● 离线",
+                                    fg=GREEN if online else MUTED)
+            self.rv_serial.configure(text="Serial: %s" % (serial or "—"))
+        except tk.TclError:
+            pass
+
+    def _send_key(self, name):
+        self._append_remote("→ 发送按键 %s" % name)
+
+        def done(r, err):
+            if err:
+                self._append_remote("✗ %s 失败：%s" % (name, err))
+                return
+            self._append_remote("✓ %s（keycode %s）" % (name, r.get("code")))
+        self._bg("key", {"name": name}, done)
+
+    def _send_text(self):
+        text = self.remote_text.get()
+        if not text.strip():
+            return
+
+        def done(r, err):
+            if err:
+                self._append_remote("✗ 输入失败：" + err)
+                return
+            self._append_remote("✓ 已输入：%s" % text)
+            self.remote_text.set("")
+        self._bg("text", {"content": text}, done)
+
+    def _append_remote(self, msg):
+        w = self.outs.get("remote")
+        if w is None:
+            return
+        try:
+            w.configure(state="normal")
+            w.insert("end", msg + "\n")
+            w.see("end")
+            w.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- 5 应用安装
+    def _page_install(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "应用安装",
+                   "把本地 APK 装到盒子上；批量模式一次选多个，装完逐个给结果。")
+
+        r0 = self._row(p)
+        self.install_mode = tk.StringVar(value="single")
+        self.apk_files = []
+        self.btn_i_single = RoundedButton(r0, "单个安装", kind="tab_on", height=34,
+                                          width=104, surface=WHITE,
+                                          command=lambda: self._imode("single"))
+        self.btn_i_single.pack(side="left")
+        self.btn_i_batch = RoundedButton(r0, "批量安装", kind="tab_off", height=34,
+                                         width=104, surface=WHITE,
+                                         command=lambda: self._imode("batch"))
+        self.btn_i_batch.pack(side="left", padx=8)
+
+        box = tk.Frame(p, bg="#F7F8FA", highlightthickness=1,
+                       highlightbackground=GRP, cursor="hand2")
+        box.pack(fill="x", padx=22, pady=(0, 8))
+        self.lbl_apk = tk.Label(box, text="点击选择 APK 文件\n支持 .apk 格式",
+                                bg="#F7F8FA", fg=TEXT, font=FONT, justify="center",
+                                cursor="hand2")
+        self.lbl_apk.pack(pady=14)
+        for w in (box, self.lbl_apk):
+            w.bind("<Button-1>", lambda e: self._pick_apks())
+
+        self.opt_replace = self._opt(p, "替换已存在的应用", "装了同包名则覆盖为新版本", True)
+        self.opt_grant = self._opt(p, "自动授予权限", "装完直接给运行时权限（Android 6+）")
+        self.opt_sdcard = self._opt(p, "安装到 SD 卡", "装到外部存储（新系统已废弃）")
+        self.opt_downgrade = self._opt(p, "允许降级安装", "允许装版本号更低的包")
+        self.opt_test = self._opt(p, "允许测试应用", "允许装 debug/test 标记的包")
+
+        ra = self._row(p)
+        RoundedButton(ra, "安装应用", kind="primary", height=34, width=112,
+                      surface=WHITE, command=self._do_install).pack(side="left")
+        RoundedButton(ra, "清空选择", kind="outline", height=34, width=88,
+                      surface=WHITE, command=self._clear_apks).pack(side="left", padx=8)
+        self._out(p, "install", height=5)
+        return p
+
+    def _opt(self, p, title, hint, default=False):
+        """一行安装选项：勾选框 + 灰色说明"""
+        row = tk.Frame(p, bg=WHITE)
+        row.pack(fill="x", padx=22, pady=1)
+        var = tk.BooleanVar(value=default)
+        CheckBox(row, title, var, surface=WHITE).pack(side="left")
+        tk.Label(row, text=hint, bg=WHITE, fg=MUTED,
+                 font=FONT_S).pack(side="left", padx=(10, 0))
+        return var
+
+    def _imode(self, mode):
+        self.install_mode.set(mode)
+        single = mode == "single"
+        self.btn_i_single.set_kind("tab_on" if single else "tab_off")
+        self.btn_i_batch.set_kind("tab_off" if single else "tab_on")
+        if self.apk_files and len(self.apk_files) > 1 and single:
+            self.apk_files = self.apk_files[:1]
+            self._render_apks()
+
+    def _pick_apks(self):
+        types = [("Android 安装包", "*.apk"), ("所有文件", "*.*")]
+        if self.install_mode.get() == "single":
+            f = filedialog.askopenfilename(parent=self.win, title="选择 APK",
+                                           filetypes=types)
+            self.apk_files = [f] if f else []
+        else:
+            fs = filedialog.askopenfilenames(parent=self.win, title="选择 APK（可多选）",
+                                             filetypes=types)
+            self.apk_files = list(fs)
+        self._render_apks()
+
+    def _render_apks(self):
+        files = self.apk_files
+        if not files:
+            text = "点击选择 APK 文件\n支持 .apk 格式"
+        else:
+            total = 0
+            for f in files:
+                try:
+                    total += os.path.getsize(f)
+                except OSError:
+                    pass
+            head = "%d 个文件，共 %s\n%s" % (len(files), stb_api.human(total),
+                                             os.path.basename(files[0]))
+            if len(files) > 1:
+                head += " 等"
+            text = head
+        try:
+            self.lbl_apk.configure(text=text)
+        except tk.TclError:
+            pass
+
+    def _clear_apks(self):
+        self.apk_files = []
+        self._render_apks()
+        self._set_text(self.outs.get("install"), "")
+
+    def _do_install(self):
+        if not self.apk_files:
+            self._set_text(self.outs.get("install"), "请先点击上方区域选择 APK 文件")
+            return
+        params = {"files": list(self.apk_files),
+                  "replace": self.opt_replace.get(),
+                  "grant": self.opt_grant.get(),
+                  "sdcard": self.opt_sdcard.get(),
+                  "downgrade": self.opt_downgrade.get(),
+                  "test": self.opt_test.get()}
+        self.exec_api("install", "install", params, self._fmt_install,
+                      busy="正在安装…（大包需要一点时间）")
+
+    @staticmethod
+    def _fmt_install(r):
+        lines = ["共 %d 个：成功 %d，失败 %d"
+                 % (r.get("count", 0), r.get("done", 0), r.get("failed", 0)), ""]
+        for it in r.get("results", []):
+            lines.append("%s %s" % ("✓" if it["ok"] else "✗", it["file"]))
+            detail = "    %s" % it["msg"]
+            if it.get("sec"):
+                detail += " ｜ %s ｜ %ss" % (stb_api.human(it.get("bytes") or 0),
+                                             it["sec"])
+            lines.append(detail)
+        if r.get("note"):
+            lines += ["", r["note"]]
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 6 文件传送
+    def _page_transfer(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "文件传送",
+                   "上传：本地文件推到盒子；下载：把盒子里的文件取回本地目录。")
+
+        tk.Label(p, text="上传（Push）", bg=WHITE, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=22, pady=(2, 2))
+        r1 = self._row(p)
+        tk.Label(r1, text="设备保存路径", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.push_dest = tk.StringVar(value="/sdcard/")
+        ttk.Entry(r1, textvariable=self.push_dest, width=24).pack(side="left", padx=8,
+                                                                  ipady=1)
+        RoundedButton(r1, "选择文件", kind="outline", height=34, width=88,
+                      surface=WHITE, command=self._pick_upload).pack(side="left")
+        self.push_files = []
+
+        r2 = self._row(p)
+        self.lbl_push = tk.Label(r2, text="未选择文件", bg=WHITE, fg=MUTED, font=FONT,
+                                 anchor="w", width=52)
+        self.lbl_push.pack(side="left")
+        RoundedButton(r2, "开始上传", kind="primary", height=34, width=104,
+                      surface=WHITE, command=self._do_push).pack(side="left", padx=(8, 0))
+
+        tk.Frame(p, bg=GRID_LINE, height=1).pack(fill="x", padx=22, pady=6)
+        tk.Label(p, text="下载（Pull）", bg=WHITE, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=22, pady=(0, 2))
+        r3 = self._row(p)
+        tk.Label(r3, text="设备文件路径", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.pull_path = tk.StringVar(value="/sdcard/")
+        ttk.Entry(r3, textvariable=self.pull_path, width=40).pack(side="left", padx=8,
+                                                                  ipady=1)
+
+        r4 = self._row(p)
+        tk.Label(r4, text="本地保存到　", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.pull_dir = tk.StringVar(value=self.app.out_dir.get())
+        ttk.Entry(r4, textvariable=self.pull_dir, width=40).pack(side="left", padx=8,
+                                                                 ipady=1)
+        RoundedButton(r4, "浏览", kind="outline", height=34, width=72, surface=WHITE,
+                      command=lambda: self._pick_dir(self.pull_dir)).pack(side="left")
+        RoundedButton(r4, "开始下载", kind="primary", height=34, width=104,
+                      surface=WHITE, command=self._do_pull).pack(side="left", padx=(10, 0))
+
+        self._out(p, "transfer", height=5)
+        return p
+
+    def _pick_upload(self):
+        fs = filedialog.askopenfilenames(parent=self.win, title="选择要上传的文件")
+        self.push_files = list(fs)
+        if not fs:
+            self.lbl_push.configure(text="未选择文件")
+            return
+        total = 0
+        for f in fs:
+            try:
+                total += os.path.getsize(f)
+            except OSError:
+                pass
+        if len(fs) == 1:
+            self.lbl_push.configure(text="%s（%s）"
+                                    % (os.path.basename(fs[0]), stb_api.human(total)))
+        else:
+            self.lbl_push.configure(text="%d 个文件，共 %s" % (len(fs),
+                                                              stb_api.human(total)))
+
+    def _do_push(self):
+        if not self.push_files:
+            self._set_text(self.outs.get("transfer"), "请先点「选择文件」")
+            return
+        self.exec_api("transfer", "push",
+                      {"files": list(self.push_files), "dest": self.push_dest.get()},
+                      self._fmt_push, busy="正在上传…")
+
+    def _do_pull(self):
+        path = self.pull_path.get().strip()
+        if not path or path == "/sdcard/":
+            self._set_text(self.outs.get("transfer"),
+                           "请填写设备上的文件完整路径，例如 /sdcard/movie.mp4")
+            return
+        self.exec_api("transfer", "pull",
+                      {"path": path, "out": self.pull_dir.get()},
+                      self._fmt_pull, busy="正在下载…（大文件需要一点时间）")
+
+    @staticmethod
+    def _fmt_push(r):
+        lines = ["保存到 %s：成功 %d / 共 %d"
+                 % (r.get("dest"), r.get("done", 0), r.get("count", 0)), ""]
+        for it in r.get("results", []):
+            lines.append("%s %s → %s" % ("✓" if it["ok"] else "✗",
+                                         it["file"], it.get("remote") or ""))
+            detail = "    %s" % it.get("msg", "")
+            if it.get("speed"):
+                detail += " ｜ %s/s ｜ %ss" % (stb_api.human(it["speed"]), it.get("sec"))
+            lines.append(detail)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _fmt_pull(r):
+        return "已下载到：%s\n大小：%s ｜ 耗时 %ss ｜ %s/s" % (
+            r.get("local"), stb_api.human(r.get("bytes") or 0), r.get("sec"),
+            stb_api.human(r.get("speed") or 0))
+
+    # ---------------------------------------------------------- 7 文件管理
+    def _page_files(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "文件管理",
+                   "浏览盒子里的文件：改内容、新建、删除。改系统目录要先点「系统可写」。")
+
+        r = self._row(p)
+        tk.Label(r, text="路径", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.fm_path = tk.StringVar(value="/sdcard")
+        ent = ttk.Entry(r, textvariable=self.fm_path, width=34, font=FONT)
+        ent.pack(side="left", padx=8, ipady=1)
+        ent.bind("<Return>", lambda e: self._fm_list())
+        RoundedButton(r, "上级", kind="outline", height=32, width=64, surface=WHITE,
+                      command=self._fm_up).pack(side="left")
+        RoundedButton(r, "刷新", kind="outline", height=32, width=64, surface=WHITE,
+                      command=lambda: self._fm_list()).pack(side="left", padx=6)
+
+        r2 = self._row(p)
+        RoundedButton(r2, "新建文件夹", kind="outline", height=32, width=100,
+                      surface=WHITE,
+                      command=lambda: self._fm_new("dir")).pack(side="left")
+        RoundedButton(r2, "新建文件", kind="outline", height=32, width=88,
+                      surface=WHITE,
+                      command=lambda: self._fm_new("file")).pack(side="left", padx=6)
+        RoundedButton(r2, "编辑内容", kind="primary", height=32, width=88,
+                      surface=WHITE,
+                      command=self._fm_edit).pack(side="left")
+        RoundedButton(r2, "删除", kind="pink", height=32, width=72, surface=WHITE,
+                      command=self._fm_delete).pack(side="left", padx=6)
+        tk.Label(r2, text="双击目录进入，双击文件编辑", bg=WHITE, fg=MUTED,
+                 font=FONT_S).pack(side="left", padx=(10, 0))
+
+        box = tk.Frame(p, bg=WHITE)
+        box.pack(fill="both", expand=True, padx=22, pady=(0, 4))
+        tv = ttk.Treeview(box, columns=("name", "size", "perm", "owner", "time"),
+                          show="headings", height=10, selectmode="browse")
+        for key, title, width, anchor in (("name", "名称", 200, "w"),
+                                          ("size", "大小", 72, "e"),
+                                          ("perm", "权限", 96, "w"),
+                                          ("owner", "属主", 100, "w"),
+                                          ("time", "修改时间", 136, "w")):
+            # 表头对齐方式跟数据一致，且只让名称列吃剩余宽度，其余列固定，
+            # 否则窗口一变宽，时间列就被挤出可视区（之前只显示到「2026-04-05 1」）
+            tv.heading(key, text=title, anchor=anchor)
+            tv.column(key, width=width, minwidth=width, anchor=anchor,
+                      stretch=(key == "name"))
+        sb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tv.bind("<Double-1>", self._fm_open)
+        tv.bind("<Return>", lambda e: self._fm_open(None))
+        tv.bind("<Delete>", lambda e: self._fm_delete())
+        self.fm_tree = tv
+        self.fm_entries = {}
+
+        legend = tk.Label(
+            p, text="权限/属主/时间都取自设备端 ls 原始输出；目录没有大小（Android 的 ls 不给），"
+                    "FAT 存储卷（/sdcard）权限与时间统一由挂载决定，整列相同属正常",
+            bg=WHITE, fg=MUTED, font=FONT_S, anchor="w", justify="left",
+            wraplength=640)
+        legend.pack(fill="x", padx=24, pady=(2, 0))
+
+        self.fm_status = tk.Label(p, text="", bg=WHITE, fg=MUTED, font=FONT_S,
+                                  anchor="w")
+        self.fm_status.pack(fill="x", padx=24, pady=(0, 8))
+        self._fm_list()
+        return p
+
+    def _bg(self, name, params, done):
+        """工具箱里跑一条 API，回调在主线程执行：done(结果, 错误文本)"""
+        def job():
+            try:
+                r = self.app._api(name, params)
+            except Exception as e:
+                self._safe_call(lambda msg=str(e): done(None, msg))
+                return
+            self._safe_call(lambda: done(r, None))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _fm_list(self, path=None):
+        path = (path if path is not None else self.fm_path.get()).strip() or "/sdcard"
+        self.fm_path.set(path)
+        try:
+            self.fm_status.configure(text="读取中…")
+        except tk.TclError:
+            return
+
+        def done(r, err):
+            if err:
+                self.fm_status.configure(text="读取失败：" + err)
+                return
+            self.fm_entries = {x["name"]: x for x in r["entries"]}
+            tv = self.fm_tree
+            tv.delete(*tv.get_children())
+            for x in r["entries"]:
+                # 目录与软链没有字节数（Android 的 ls 不打印），显示 — 而不是 0
+                size = stb_api.human(x["size"]) if x["size"] else "—"
+                if x["type"] == "link":
+                    name = "%s → %s" % (x["name"], x["target"] or "?")
+                elif x["is_dir"]:
+                    name = x["name"] + "/"
+                else:
+                    name = x["name"]
+                # 补上类型首字符（d/l/-），和 ls -l 一致，一眼能看出是解析出来的真权限
+                head = {"dir": "d", "link": "l"}.get(x["type"], "-")
+                owner = x["owner"] or ""
+                if x["group"]:
+                    owner = "%s:%s" % (owner, x["group"])
+                tv.insert("", "end", iid=x["name"],
+                          values=(name, size, head + x["perm"], owner, x["time"]))
+            self.fm_status.configure(text="共 %d 项 ｜ %s" % (r["count"], r["path"]))
+        self._bg("ls", {"path": path}, done)
+
+    def _fm_selected(self):
+        sel = self.fm_tree.selection()
+        if not sel:
+            self.fm_status.configure(text="先在列表里选一项")
+            return None
+        return self.fm_entries.get(sel[0])
+
+    def _fm_up(self):
+        cur = self.fm_path.get().strip().rstrip("/")
+        if not cur or cur == "":
+            return
+        parent = os.path.dirname(cur) or "/"
+        self._fm_list(parent)
+
+    def _fm_open(self, _event):
+        item = self._fm_selected()
+        if not item:
+            return
+        cur = self.fm_path.get().strip().rstrip("/")
+        full = cur + "/" + item["name"]
+        if item["is_dir"]:
+            self._fm_list(full)
+        else:
+            self._fm_edit()
+
+    def _fm_new(self, kind):
+        title = "新建文件夹" if kind == "dir" else "新建文件名"
+        name = simpledialog.askstring(title, "名称：", parent=self.win)
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        cur = self.fm_path.get().strip().rstrip("/")
+        full = cur + "/" + name
+
+        def done(r, err):
+            if err:
+                self.fm_status.configure(text="失败：" + err)
+                return
+            self._fm_list()
+            if kind == "file":
+                self._fm_editor(full, "", is_new=True)
+        if kind == "dir":
+            self._bg("mkdir", {"path": full}, done)
+        else:
+            self._bg("fwrite", {"path": full, "content": ""}, done)
+
+    def _fm_edit(self):
+        item = self._fm_selected()
+        if not item:
+            return
+        if item["is_dir"]:
+            self.fm_status.configure(text="目录不能编辑，双击可进入")
+            return
+        cur = self.fm_path.get().strip().rstrip("/")
+        full = cur + "/" + item["name"]
+        self.fm_status.configure(text="读取 %s …" % item["name"])
+
+        def done(r, err):
+            if err:
+                self.fm_status.configure(text="打开失败：" + err)
+                return
+            self.fm_status.configure(text="已打开 %s（%s）"
+                                     % (item["name"], stb_api.human(r["bytes"])))
+            self._fm_editor(full, r["content"])
+        self._bg("fread", {"path": full}, done)
+
+    def _fm_editor(self, path, content, is_new=False):
+        win = tk.Toplevel(self.win)
+        win.title("编辑 - %s" % os.path.basename(path))
+        win.configure(bg=BG)
+        _place_center(win, self.win, 760, 560)
+        win.transient(self.win)
+
+        tk.Label(win, text=path, bg=BG, fg=SUB, font=FONT_S,
+                 anchor="w").pack(fill="x", padx=14, pady=(10, 4))
+        box = tk.Frame(win, bg=WHITE, highlightthickness=1, highlightbackground=GRP)
+        box.pack(fill="both", expand=True, padx=12)
+        txt = tk.Text(box, wrap="none", font=MONO, bg="#1E1F22", fg="#D6D9DE",
+                      insertbackground="#D6D9DE", bd=0, padx=10, pady=8,
+                      highlightthickness=0, undo=True)
+        tsb = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=tsb.set)
+        txt.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+        txt.insert("1.0", content)
+        txt.focus_set()
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=12, pady=10)
+        hint = tk.Label(bar, text="UTF-8 文本；系统目录需先点「系统可写」",
+                        bg=BG, fg=MUTED, font=FONT_S)
+        hint.pack(side="left")
+
+        def do_save():
+            data = txt.get("1.0", "end-1c")
+            hint.configure(text="保存中…")
+
+            def done(r, err):
+                if err:
+                    hint.configure(text="保存失败：" + err)
+                    return
+                win.destroy()
+                self._fm_list()
+                self.fm_status.configure(text="已保存 %s（%s）"
+                                         % (os.path.basename(path),
+                                            stb_api.human(r["bytes"])))
+            self._bg("fwrite", {"path": path, "content": data}, done)
+
+        RoundedButton(bar, "取消", kind="outline", height=34, width=80,
+                      surface=BG, command=win.destroy).pack(side="right")
+        RoundedButton(bar, "保存", kind="primary", height=34, width=96,
+                      surface=BG, command=do_save).pack(side="right", padx=8)
+        if is_new:
+            hint.configure(text="新文件，写完点保存")
+
+    def _fm_delete(self):
+        item = self._fm_selected()
+        if not item:
+            return
+        cur = self.fm_path.get().strip().rstrip("/")
+        full = cur + "/" + item["name"]
+        what = "目录（连同里面所有文件）" if item["is_dir"] else "文件"
+        if not messagebox.askyesno("确认删除",
+                                   "要删除这个%s吗？\n\n%s\n\n删除后无法恢复。"
+                                   % (what, full), parent=self.win):
+            return
+
+        def done(r, err):
+            if err:
+                self.fm_status.configure(text="删除失败：" + err)
+                return
+            self._fm_list()
+            self.fm_status.configure(text="已删除 %s" % full)
+        self._bg("fdel", {"path": full, "recursive": True}, done)
+
+    # ---------------------------------------------------------- 8 开机动画
+    def _page_bootanim(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "换开机动画",
+                   "开机动画在 /system/media/bootanimation.zip（部分机型在 /oem/media）。"
+                   "替换到 /data/local/bootanimation.zip 更稳：不动系统分区，删掉即可恢复原动画。")
+        r = self._row(p)
+        RoundedButton(r, "查看现有", kind="outline", height=34, width=100,
+                      surface=WHITE,
+                      command=lambda: self.exec_api("bootanim", "bootanim",
+                                                    {"action": "info"},
+                                                    self._fmt_anim_info)).pack(side="left")
+        RoundedButton(r, "备份到本地", kind="outline", height=34, width=112,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "bootanim", "bootanim",
+                          {"action": "backup", "out": self.app.out_dir.get()},
+                          self._fmt_anim_backup)).pack(side="left", padx=8)
+        RoundedButton(r, "选择 zip 替换", kind="primary", height=34, width=120,
+                      surface=WHITE, command=self._install_anim).pack(side="left")
+        self._out(p, "bootanim", height=10)
+        return p
+
+    @staticmethod
+    def _fmt_anim_info(r):
+        found = r.get("found") or []
+        lines = ["找到 %d 处开机动画：" % len(found)]
+        for it in found:
+            line = it["ls"].strip()
+            lines.append("  " + line)
+            if "->" in line:
+                lines.append("     └ 是软链，实际文件在 %s"
+                             % line.split("->")[-1].strip())
+        if not found:
+            lines.append("  （没找到，可能固件用了别的路径或自定义动画）")
+        lines += ["", r.get("note", "")]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _fmt_anim_backup(r):
+        saved = r.get("saved") or []
+        if not saved:
+            return "没有备份到任何文件。\n" + (r.get("note") or "")
+        lines = ["已备份 %d 个：" % len(saved)]
+        for it in saved:
+            lines.append("  %s\n    → %s（%s）" % (
+                it["from"], it["to"], stb_api.human(it["bytes"])))
+        return "\n".join(lines)
+
+    def _install_anim(self):
+        src = filedialog.askopenfilename(
+            parent=self.win, title="选择 bootanimation.zip",
+            filetypes=[("开机动画", "*.zip"), ("所有文件", "*.*")])
+        if not src:
+            return
+        target = "/data/local/bootanimation.zip"
+        if not messagebox.askyesno(
+                "替换开机动画",
+                "将把\n%s\n推送到\n%s\n\n推送后重启才生效，继续吗？" % (src, target),
+                parent=self.win):
+            return
+        self.exec_api("bootanim", "bootanim",
+                      {"action": "install", "image": src, "target": target},
+                      lambda r: "已替换：%s（%s）\n%s"
+                      % (r.get("target"), stb_api.human(r.get("bytes")),
+                         r.get("note", "")))
+
+    # ---------------------------------------------------------- 6 分辨率
+    def _page_wm(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "改分辨率 / DPI",
+                   "用系统自带的 wm 命令改显示尺寸与密度，立即生效且重启后仍在；"
+                   "改错了点「还原」即可回到出厂值。")
+        r = self._row(p)
+        RoundedButton(r, "读取当前", kind="outline", height=34, width=100,
+                      surface=WHITE,
+                      command=lambda: self.exec_api("wm", "wm", {"action": "get"},
+                                                    self._fmt_wm)).pack(side="left")
+        RoundedButton(r, "还原出厂", kind="refresh", height=34, width=100,
+                      surface=WHITE,
+                      command=lambda: self.exec_api("wm", "wm", {"action": "reset"},
+                                                    self._fmt_wm)).pack(side="left", padx=8)
+
+        r2 = self._row(p)
+        tk.Label(r2, text="分辨率", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.wm_size = ttk.Combobox(
+            r2, width=13, values=("1280x720", "1920x1080", "2560x1440", "3840x2160"))
+        self.wm_size.set("1920x1080")
+        self.wm_size.pack(side="left", padx=8, ipady=1)
+        RoundedButton(r2, "应用分辨率", kind="primary", height=34, width=112,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "wm", "wm", {"action": "size", "value": self.wm_size.get()},
+                          self._fmt_wm)).pack(side="left")
+
+        r3 = self._row(p)
+        tk.Label(r3, text="DPI", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.wm_dpi = ttk.Combobox(
+            r3, width=8, values=("120", "160", "213", "240", "320", "480"))
+        self.wm_dpi.set("240")
+        self.wm_dpi.pack(side="left", padx=8, ipady=1)
+        RoundedButton(r3, "应用 DPI", kind="primary", height=34, width=112,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "wm", "wm", {"action": "density", "value": self.wm_dpi.get()},
+                          self._fmt_wm)).pack(side="left")
+        self._out(p, "wm", height=8)
+        return p
+
+    @staticmethod
+    def _fmt_wm(r):
+        lines = []
+        if r.get("cmd"):
+            lines += ["$ " + r["cmd"], (r.get("out") or "").strip(), ""]
+        lines += ["当前尺寸：%s" % (r.get("size") or "-"),
+                  "当前密度：%s" % (r.get("density") or "-")]
+        if r.get("note"):
+            lines += ["", r["note"]]
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 7 日志
+    def _page_logs(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "抓全量日志",
+                   "一次收齐 logcat、dmesg、系统属性、分区表、挂载表、应用清单，"
+                   "打成 zip 方便发群排查。")
+        r = self._row(p)
+        tk.Label(r, text="保存到", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        v = tk.StringVar(value=self.app.out_dir.get())
+        ttk.Entry(r, textvariable=v, width=46).pack(side="left", padx=8, ipady=1)
+        RoundedButton(r, "浏览", kind="outline", height=34, width=76, surface=WHITE,
+                      command=lambda: self._pick_dir(v)).pack(side="left")
+        self.zip_var = tk.BooleanVar(value=True)
+        CheckBox(r, "打包 zip", self.zip_var).pack(side="left", padx=(12, 0))
+        RoundedButton(r, "开始采集", kind="primary", height=34, width=104,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "logs", "logs", {"out": v.get(), "zip": self.zip_var.get()},
+                          self._fmt_logs)).pack(side="left", padx=(10, 0))
+        self._out(p, "logs", height=10)
+        return p
+
+    @staticmethod
+    def _fmt_logs(r):
+        lines = ["已保存到：%s" % r.get("dir"), ""]
+        for it in r.get("files", []):
+            lines.append("  %-14s %s" % (it["file"], stb_api.human(it["bytes"])))
+        if r.get("zip"):
+            lines += ["", "压缩包：%s" % r["zip"]]
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- 8 截屏
+    def _page_screencap(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "截屏",
+                   "把盒子当前画面存成本地 PNG，保存目录跟备份目录一致。")
+        r = self._row(p)
+        RoundedButton(r, "立即截屏", kind="primary", height=34, width=110,
+                      surface=WHITE,
+                      command=lambda: self.exec_api(
+                          "screencap", "screencap",
+                          {"out": self.app.out_dir.get()},
+                          self._fmt_shot)).pack(side="left")
+        self._out(p, "screencap", height=8)
+        return p
+
+    @staticmethod
+    def _fmt_shot(r):
+        return "已保存：%s\n大小：%s" % (r.get("file"), stb_api.human(r.get("bytes")))
+
+    # ---------------------------------------------------------- 9 清 Data
+    def _page_wipe_data(self):
+        p = tk.Frame(self.body, bg=WHITE)
+        self._head(p, "清 Data 分区",
+                   "等于恢复出厂设置：删除 /data 与 /cache 下的全部应用数据与设置，"
+                   "盒子回到刚刷完机的状态。此操作不可恢复。")
+        warn = tk.Label(
+            p, bg="#FDF0EF", fg=RED, font=FONT_B, justify="left", wraplength=620,
+            padx=14, pady=10,
+            text="⚠  清空后盒子里的应用数据、登录状态与个人设置会全部丢失，"
+                 "且无法找回；运营商 IPTV 账号可能需要重新登录。"
+                 "请先确认重要分区已经备份完成。")
+        warn.pack(fill="x", padx=22, pady=(0, 14))
+
+        r = self._row(p)
+        tk.Label(r, text="输入 WIPE 确认", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        v = tk.StringVar()
+        ttk.Entry(r, textvariable=v, width=12).pack(side="left", padx=8, ipady=1)
+        self.wipe_reboot = tk.BooleanVar(value=True)
+        CheckBox(r, "清理后重启", self.wipe_reboot).pack(side="left", padx=(10, 0))
+        RoundedButton(r, "清空 Data", kind="pink", height=34, width=112,
+                      surface=WHITE,
+                      command=lambda: self._do_wipe(v.get())).pack(side="left", padx=(14, 0))
+        self._out(p, "wipe-data", height=8)
+        return p
+
+    def _do_wipe(self, token):
+        if token.strip() != "WIPE":
+            messagebox.showwarning("未确认", "请在输入框里输入 WIPE（大写）再执行",
+                                   parent=self.win)
+            return
+        if not messagebox.askyesno(
+                "最后确认",
+                "即将清空设备 /data 与 /cache，全部应用数据将被删除且不可恢复。\n\n"
+                "确定继续吗？", parent=self.win):
+            return
+        self.exec_api("wipe-data", "wipe-data",
+                      {"confirm": "WIPE", "reboot": self.wipe_reboot.get()},
+                      self._fmt_wipe)
+
+    @staticmethod
+    def _fmt_wipe(r):
+        lines = ["已执行："]
+        for st in r.get("steps", []):
+            lines.append("$ %s%s" % (st["cmd"], ("  → " + st["out"]) if st.get("out") else ""))
+        if r.get("note"):
+            lines += ["", r["note"]]
+        return "\n".join(lines)
+
+
+# ============================================================ 终端窗口
+class TermWindow(object):
+    """终端：ADB Shell（行模式）+ 串口（字符模式，可按键打断 U-Boot）"""
+
+    BAUD = ("9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600")
+
+    def __init__(self, app):
+        self.app = app
+        self.mode = "adb"
+        self.proc = None
+        self.ser = None
+        self.alive = False
+        # 读线程不能直接碰 Tk（跨线程调 after 会被 Tcl 拒绝且异常被吞掉），
+        # 统一投递到队列，由主线程的 _pump 取出来显示。
+        self._q = queue.Queue()
+
+        win = tk.Toplevel(app.root)
+        self.win = win
+        win.title("终端 - %s v%s" % (APP_TITLE, APP_VERSION))
+        win.minsize(720, 480)
+        _place_center(win, app.root, 880, 600)
+        win.configure(bg=BG)
+        win.transient(app.root)
+        try:
+            win.iconbitmap(_icon_path())
+        except Exception:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # ---------------- 顶栏：模式 + 连接状态 + 动作
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill="x", padx=14, pady=(14, 8))
+        self.tab_adb = RoundedButton(top, "ADB Shell", kind="tab_on", height=40,
+                                     radius=8, font=FONT_TAB, surface=BG,
+                                     icon="🔗", command=lambda: self.set_mode("adb"))
+        self.tab_adb.pack(side="left")
+        self.tab_ser = RoundedButton(top, "串口 TTL", kind="tab_off", height=40,
+                                     radius=8, font=FONT_TAB, surface=BG,
+                                     icon="🔌", command=lambda: self.set_mode("serial"))
+        self.tab_ser.pack(side="left", padx=(8, 0))
+        self.lbl_state = tk.Label(top, text="● 未连接", bg=BG, fg=RED, font=FONT_L)
+        self.lbl_state.pack(side="left", padx=(16, 0))
+
+        RoundedButton(top, "保存日志", kind="outline", height=36, surface=BG,
+                      command=self.save_log).pack(side="right")
+        RoundedButton(top, "清屏", kind="outline", height=36, surface=BG,
+                      command=self.clear).pack(side="right", padx=8)
+
+        # ---------------- 参数区（两种模式各一套）
+        self.par_adb = tk.Frame(win, bg=WHITE, highlightthickness=1,
+                                highlightbackground=GRP)
+        self.par_ser = tk.Frame(win, bg=WHITE, highlightthickness=1,
+                                highlightbackground=GRP)
+
+        a = tk.Frame(self.par_adb, bg=WHITE)
+        a.pack(fill="x", padx=12, pady=10)
+        tk.Label(a, text="目标", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.lbl_target = tk.Label(a, text=app.adb_serial or "（未连接设备）",
+                                   bg=WHITE, fg=LINK_BLUE, font=FONT)
+        self.lbl_target.pack(side="left", padx=(8, 16))
+        self.btn_adb_open = RoundedButton(a, "连接", kind="primary", height=34,
+                                          width=88, surface=WHITE,
+                                          command=self.connect)
+        self.btn_adb_open.pack(side="left")
+        self.btn_adb_close = RoundedButton(a, "断开", kind="outline", height=34,
+                                          width=88, surface=WHITE,
+                                          command=self.disconnect)
+        self.btn_adb_close.pack(side="left", padx=8)
+
+        s = tk.Frame(self.par_ser, bg=WHITE)
+        s.pack(fill="x", padx=12, pady=10)
+        tk.Label(s, text="串口", bg=WHITE, fg=TEXT, font=FONT).pack(side="left")
+        self.cb_port = ttk.Combobox(s, width=30, state="readonly", font=FONT_S)
+        self.cb_port.pack(side="left", padx=8, ipady=1)
+        RoundedButton(s, "刷新", kind="outline", height=34, width=72, surface=WHITE,
+                      command=self.refresh_ports).pack(side="left")
+        tk.Label(s, text="波特率", bg=WHITE, fg=TEXT, font=FONT).pack(side="left",
+                                                                     padx=(14, 0))
+        self.cb_baud = ttk.Combobox(s, width=8, state="readonly", font=FONT_S,
+                                    values=self.BAUD)
+        self.cb_baud.set("115200")
+        self.cb_baud.pack(side="left", padx=8, ipady=1)
+        self.btn_ser_open = RoundedButton(s, "打开", kind="primary", height=34,
+                                          width=88, surface=WHITE,
+                                          command=self.connect)
+        self.btn_ser_open.pack(side="left", padx=(8, 0))
+        self.btn_ser_close = RoundedButton(s, "关闭", kind="outline", height=34,
+                                           width=88, surface=WHITE,
+                                           command=self.disconnect)
+        self.btn_ser_close.pack(side="left", padx=8)
+
+        # ---------------- 输出区
+        box = tk.Frame(win, bg="#1E1F22")
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.out = tk.Text(box, wrap="char", font=("Consolas", 10), bg="#1E1F22",
+                           fg="#D6D9DE", insertbackground="#D6D9DE", bd=0,
+                           padx=10, pady=8, highlightthickness=0, takefocus=1)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.out.yview)
+        self.out.configure(yscrollcommand=sb.set)
+        self.out.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.out.bind("<KeyPress>", self.on_key)
+
+        # ---------------- 底部：ADB 命令输入
+        self.cmd_bar = tk.Frame(win, bg=BG)
+        self.cmd_bar.pack(fill="x", padx=14, pady=(0, 14))
+        tk.Label(self.cmd_bar, text="adb shell", bg=BG, fg=SUB,
+                 font=MONO).pack(side="left")
+        self.entry = ttk.Entry(self.cmd_bar)
+        self.entry.pack(side="left", fill="x", expand=True, padx=8, ipady=2)
+        self.entry.bind("<Return>", self.send)
+        RoundedButton(self.cmd_bar, "发送", kind="primary", height=36, width=88,
+                      surface=BG, command=self.send).pack(side="left")
+
+        win.bind("<Escape>", lambda e: self.on_close())
+        self.refresh_ports()
+        self.set_mode("adb")
+        self.connect()
+        self.win.after(80, self._pump)
+
+    # ---------------------------------------------------------- 生命周期
+    def on_close(self):
+        self.disconnect()
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def _safe_call(self, fn):
+        """后台线程调用：塞进队列，交给主线程执行"""
+        try:
+            self._q.put(("call", fn))
+        except Exception:
+            pass
+
+    def _pump(self):
+        """主线程定时取队列：字节进输出区，函数直接执行"""
+        try:
+            while True:
+                kind, payload = self._q.get_nowait()
+                if kind == "data":
+                    self._append(payload.decode("utf-8", "replace")
+                                 .replace("\r\n", "\n"))
+                else:
+                    payload()
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            self.win.after(80, self._pump)
+        except tk.TclError:
+            pass
+
+    def _state(self, text, color):
+        try:
+            self.lbl_state.configure(text="● " + text, fg=color)
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- 模式切换
+    def set_mode(self, mode):
+        if mode == self.mode and (self.proc or self.ser):
+            return
+        if mode != self.mode:
+            self.disconnect()
+        self.mode = mode
+        self.par_adb.pack_forget()
+        self.par_ser.pack_forget()
+        self.cmd_bar.pack_forget()
+        if mode == "adb":
+            self.tab_adb.set_kind("tab_on")
+            self.tab_ser.set_kind("tab_off")
+            self.par_adb.pack(fill="x", padx=14, pady=(0, 8),
+                              before=self.out.master)
+            self.cmd_bar.pack(fill="x", padx=14, pady=(0, 14))
+        else:
+            self.tab_adb.set_kind("tab_off")
+            self.tab_ser.set_kind("tab_on")
+            self.par_ser.pack(fill="x", padx=14, pady=(0, 8),
+                              before=self.out.master)
+            self.refresh_ports()
+        self._state("未连接", RED)
+
+    # ---------------------------------------------------------- 串口枚举
+    def refresh_ports(self):
+        items = []
+        try:
+            from serial.tools import list_ports
+            for p in list_ports.comports():
+                desc = (p.description or "").strip()
+                items.append("%s  %s" % (p.device, desc) if desc else p.device)
+        except Exception:
+            items = []
+        try:
+            self.cb_port["values"] = items
+            if items and not self.cb_port.get():
+                self.cb_port.current(0)
+            if not items:
+                self.cb_port.set("")
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- 连接 / 断开
+    def connect(self):
+        self.disconnect()
+        if self.mode == "adb":
+            self._open_adb()
+        else:
+            self._open_serial()
+
+    def disconnect(self):
+        self.alive = False
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+
+    def _open_adb(self):
+        adb = stb_api.find_adb()
+        if not adb:
+            self._append("[没找到 adb，无法开终端]\n")
+            self._state("未连接", RED)
+            return
+        cmd = [adb]
+        if self.app.adb_serial:
+            cmd += ["-s", self.app.adb_serial]
+        cmd += ["shell"]
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, bufsize=0, **stb_api.hidden_kw())
+        except Exception as e:
+            self._append("[启动 adb shell 失败：%s]\n" % e)
+            self._state("连接失败", RED)
+            return
+        self.alive = True
+        self._state("已连接（ADB）", GREEN)
+        self._append("[adb shell 已连接：%s]\n回车发送命令，cd 等状态会保留。\n"
+                     % (self.app.adb_serial or "默认设备"))
+        threading.Thread(target=self._read_adb, daemon=True).start()
+        try:
+            self.entry.focus_set()
+        except tk.TclError:
+            pass
+
+    def _open_serial(self):
+        spec = self.cb_port.get().strip()
+        port = spec.split("  ")[0].strip()
+        if not port:
+            self._append("[没有可用串口，请插上 USB-TTL 后点「刷新」]\n")
+            self._state("未连接", RED)
+            return
+        try:
+            import serial
+        except ImportError:
+            self._append("[缺少 pyserial，无法打开串口]\n")
+            self._state("连接失败", RED)
+            return
+        try:
+            self.ser = serial.Serial(port, int(self.cb_baud.get() or 115200),
+                                     timeout=0.05)
+        except Exception as e:
+            self._append("[打开 %s 失败：%s]\n" % (port, e))
+            self._state("连接失败", RED)
+            return
+        self.alive = True
+        self._state("已连接（%s）" % port, GREEN)
+        self._append("[串口 %s @ %s 已打开]\n点一下输出区后直接按键输入，"
+                     "Ctrl+C 发中断。\n" % (port, self.cb_baud.get()))
+        threading.Thread(target=self._read_serial, daemon=True).start()
+        try:
+            self.out.focus_set()
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- 读线程
+    def _read_adb(self):
+        p = self.proc
+        if p is None or p.stdout is None:
+            return
+        fd = p.stdout.fileno()
+        while self.alive:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            self._push(data)
+        if self.app.adb_serial:
+            self._push("\n[会话已结束]\n".encode("utf-8"))
+        else:
+            self._push(("\n[adb shell 已退出：本机若连着多台设备，未选定串号时会因歧义"
+                        "直接退出。请先在主界面点「检测设备」选定一台。]\n").encode("utf-8"))
+        if self.proc is p:
+            self._safe_call(lambda: self._state("已断开", RED))
+
+    def _read_serial(self):
+        s = self.ser
+        while self.alive and s is not None:
+            try:
+                data = s.read(4096)
+            except Exception:
+                break
+            if data:
+                self._push(data)
+
+    def _push(self, data):
+        try:
+            self._q.put(("data", data))
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- 输出
+    def _append(self, text):
+        try:
+            at_bottom = self.out.yview()[1] > 0.999
+            self.out.insert("end", text)
+            if at_bottom:
+                self.out.see("end")
+        except tk.TclError:
+            pass
+
+    def clear(self):
+        try:
+            self.out.delete("1.0", "end")
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------- ADB 发送
+    def send(self, _event=None):
+        if self.mode != "adb":
+            return "break"
+        line = self.entry.get()
+        self.entry.delete(0, "end")
+        if not line.strip():
+            return "break"
+        self._append("$ %s\n" % line)
+        try:
+            if self.proc is None or self.proc.poll() is not None:
+                self._append("[会话不在了，自动重连]\n")
+                self._open_adb()
+                return "break"
+            self.proc.stdin.write((line + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except Exception as e:
+            self._append("[发送失败：%s]\n" % e)
+        return "break"
+
+    # ---------------------------------------------------------- 串口按键
+    @staticmethod
+    def _key_bytes(e):
+        ks = e.keysym
+        if ks == "Return":
+            return b"\r"
+        if ks == "BackSpace":
+            return b"\x7f"
+        if ks == "Tab":
+            return b"\t"
+        if ks == "Escape":
+            return b"\x1b"
+        if ks in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next",
+                  "Insert", "Delete", "Shift_L", "Shift_R", "Control_L", "Control_R",
+                  "Alt_L", "Alt_R", "Caps_Lock", "Num_Lock", "Win_L", "Win_R"):
+            return b""
+        ch = e.char
+        if not ch:
+            return b""
+        if (e.state & 0x0004) and len(ch) == 1:      # Ctrl + 字母 → 控制字符
+            code = ord(ch.upper())
+            if 64 <= code <= 95:
+                return bytes([code - 64])
+        return ch.encode("utf-8", "replace")
+
+    def on_key(self, e):
+        """输出区按键：串口模式即时下发，其他模式一律吞掉，防止改动显示内容"""
+        if self.mode == "serial" and self.ser is not None and self.alive:
+            data = self._key_bytes(e)
+            if data:
+                try:
+                    self.ser.write(data)
+                except Exception:
+                    pass
+        return "break"
+
+    # ---------------------------------------------------------- 日志
+    def save_log(self):
+        text = ""
+        try:
+            text = self.out.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.win, title="保存终端日志", defaultextension=".txt",
+            initialfile="terminal_%s.txt" % time.strftime("%Y%m%d_%H%M%S"),
+            filetypes=[("文本", "*.txt"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self._append("\n[日志已保存：%s]\n" % path)
+        except Exception as e:
+            self._append("\n[保存失败：%s]\n" % e)
+
+
 class App(object):
     def __init__(self, root):
         self.root = root
@@ -578,7 +3025,14 @@ class App(object):
         self.usb_vendor = "amlogic"
         self.adb_serial = ""      # 当前锁定的 adb 串号（网络模式下就是 ip:port）
         self._watch_busy = False  # 后台查设备是否还在，避免叠加探测
+        self._watch_miss = 0      # 连续判定掉线的次数（两次才真清串号）
         self.last_ok_ts = 0.0     # 最近一次成功读到设备信息的时间，用来丢弃过期报错
+        # 启动就把用的是哪个 adb 记一行：网友报「找不到 adb」时不用猜
+        try:
+            append_log("%s 启动 · adb=%s" % (time.strftime("%Y-%m-%d"),
+                                             stb_api.find_adb()))
+        except Exception as e:
+            append_log("%s 启动 · adb 未找到：%s" % (time.strftime("%Y-%m-%d"), e))
         cfg = load_cfg()
         self.ip = tk.StringVar(value=cfg.get("ip") or "192.168.1.10")
         self.port = tk.StringVar(value=str(cfg.get("port") or "5555"))
@@ -728,6 +3182,12 @@ class App(object):
         self.btn_agent = RoundedButton(top, "智能体接入", kind="link", height=36,
                                        surface=BG, icon="🤖", command=self.on_agent)
         self.btn_agent.pack(side="right", padx=(0, 10))
+        self.btn_tools = RoundedButton(top, "工具箱", kind="link", height=36,
+                                       surface=BG, icon="🧰", command=self.on_tools)
+        self.btn_tools.pack(side="right", padx=(0, 10))
+        self.btn_term = RoundedButton(top, "终端", kind="link", height=36,
+                                      surface=BG, icon="⌨", command=self.on_terminal)
+        self.btn_term.pack(side="right", padx=(0, 10))
 
         r2 = tk.Frame(conn, bg=WHITE)
         r2.pack(fill="x", padx=14, pady=(0, 14))
@@ -855,22 +3315,56 @@ class App(object):
         self.lbl_conn.configure(text="● " + text, fg=color)
 
     def _watch_device(self):
-        """每 8 秒看一眼锁定的设备还在不在：关机/拔线就清空界面，IP 端口不动"""
+        """每 8 秒看一眼锁定的设备还在不在：关机/拔线就清空界面，IP 端口不动
+
+        判活用 adb devices 而不是 get-state：4.4 盒子的 adbd 被别的 adb 工具
+        （各类电视助手）抢占时 get-state 会回 unknown，devices 仍写着 device，
+        照 get-state 判会误判掉线、把串号清掉，后面所有页面都报「设备未连接」。
+        另外要连续三轮看不到才算掉线，单次抖动不动作。
+        """
         serial = self.adb_serial
         if serial and not self.busy and not self.backing_up and not self._watch_busy:
             self._watch_busy = True
 
             def job():
+                alive = True
+                m = None                          # 查询没做成时保持 None，日志里好辨认
                 try:
-                    adb = stb_api.Adb(serial=serial)
-                    r = adb.run(["get-state"], timeout=8)
-                    state = ((r["stdout"] or "") + (r["stderr"] or "")).strip()
-                    if "device" not in state:
-                        self.q.put(("dropped", serial))
+                    # adb_device_map 返回 None 表示这次没查成（抢不到锁/命令失败/
+                    # 返回码非 0），不能当成「设备不见了」，否则会把自己误判掉线
+                    m = stb_api.adb_device_map()
+                    if m is not None and m.get(serial, "") != "device":
+                        time.sleep(1.5)           # 抖一下不算，隔 1.5s 再看一次
+                        m = stb_api.adb_device_map()
+                    alive = m.get(serial, "") == "device"   # m 为 None 时下面提前返回
                 except Exception:
-                    self.q.put(("dropped", serial))
+                    alive = True                  # 查询本身失败不算掉线
                 finally:
                     self._watch_busy = False
+                if m is None:
+                    # 连查都查不成（adbd 被别的工具占着、adb 服务异常）：状态未知，
+                    # 既不清串号也不判掉线，但要留痕，否则用户只看到「一切正常」。
+                    # 实测这条路径的来源多为「别的电视助手抢了同一个 adb server」，
+                    # 那时 adb devices 会以退出码 5 空手而归，绝不能被当成设备没了。
+                    self._watch_unk = getattr(self, "_watch_unk", 0) + 1
+                    if self._watch_unk in (3, 10, 30):
+                        append_log("[巡检] adb devices 连续 %d 次没执行成功，"
+                                   "设备状态未知（串号保留，未判掉线）。"
+                                   "多半是别的 adb 工具抢了同一个 adb server，"
+                                   "可到「ADB 服务」页点重启服务" % self._watch_unk)
+                    return
+                self._watch_unk = 0
+                if alive:
+                    self._watch_miss = 0
+                else:
+                    self._watch_miss = getattr(self, "_watch_miss", 0) + 1
+                    append_log("[巡检] 第 %d 次没看到 %s，当轮 devices=%s"
+                               % (self._watch_miss, serial, m))
+                    # 连续 3 轮（约 24 秒）都看不到才判掉线：实测这台 4.4 盒子
+                    # 偶尔会短暂从 devices 里消失一下又回来，两轮就清串号太激进
+                    if self._watch_miss >= 3:
+                        self._watch_miss = 0
+                        self.q.put(("dropped", serial))
             threading.Thread(target=job, daemon=True).start()
         self.root.after(8000, self._watch_device)
 
@@ -962,7 +3456,7 @@ class App(object):
                             self.status.set("已停止 - %d%%" % int(self.prog * 100))
                         elif self.fail_n:
                             self.prog = 1.0
-                            self.status.set("100% - 完成（%d 个失败）" % self.fail_n)
+                            self.status.set("100%% - 完成（%d 个失败）" % self.fail_n)
                         else:
                             self.prog = 1.0
                             self.status.set("100% - 全部完成")
@@ -1211,6 +3705,8 @@ class App(object):
     def _serial_alive(serial):
         """这台设备现在是否真的在线（adb devices 会留着 offline 残影）"""
         try:
+            if (stb_api.adb_device_map() or {}).get(serial, "") == "device":
+                return True
             r = stb_api.Adb(serial=serial).run(["get-state"], timeout=8)
             state = ((r["stdout"] or "") + (r["stderr"] or "")).strip().lower()
         except Exception:
@@ -1607,6 +4103,32 @@ class App(object):
                       surface=BG, command=win.destroy).pack(side="left", padx=8)
         tk.Label(bar, bg=BG, fg=MUTED, font=FONT_S,
                  text="命令行也可直接用：机顶盒备份工具.exe mcp").pack(side="right")
+
+    def on_tools(self):
+        """工具箱：单实例，已开着就置顶"""
+        win = getattr(self, "tool_win", None)
+        try:
+            if win is not None and win.win.winfo_exists():
+                win.win.deiconify()
+                win.win.lift()
+                win.win.focus_force()
+                return
+        except Exception:
+            pass
+        self.tool_win = ToolWindow(self)
+
+    def on_terminal(self):
+        """终端：单实例，已开着就置顶"""
+        win = getattr(self, "term_win", None)
+        try:
+            if win is not None and win.win.winfo_exists():
+                win.win.deiconify()
+                win.win.lift()
+                win.win.focus_force()
+                return
+        except Exception:
+            pass
+        self.term_win = TermWindow(self)
 
     def on_browse(self):
         p = filedialog.askdirectory(initialdir=self.out_dir.get() or os.getcwd())

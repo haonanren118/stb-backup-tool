@@ -31,20 +31,31 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "stb-backup-tool", "version": stb_api.VERSION}
 
 # JSON Schema 类型按参数名猜，够用即可
-_BOOL_HINT = ("gzip", "quiet", "resume", "common_only", "supported")
+_BOOL_HINT = ("gzip", "quiet", "resume", "common_only", "supported", "zip", "reboot",
+              "replace", "grant", "sdcard", "downgrade", "test", "recursive",
+              "dry_run", "remove")
+
+# 这几个是计数/时长，标成 integer 智能体才知道填数字
+_INT_HINT = ("port", "chunk_mb", "workers", "timeout", "max_bytes",
+             "seconds", "max_events")
 
 
 def tool_schema(name, meta):
     props = {}
     for pname, desc in meta.get("params", {}).items():
         ptype = "boolean" if pname in _BOOL_HINT else (
-            "integer" if pname in ("port", "chunk_mb", "workers", "timeout") else "string")
-        if pname == "partitions":
+            "integer" if pname in _INT_HINT else "string")
+        if pname in ("partitions", "files"):
             ptype = "array"
             props[pname] = {"type": "array", "items": {"type": "string"},
                             "description": desc + "（也可传逗号分隔的字符串）"}
             continue
         props[pname] = {"type": ptype, "description": desc}
+    # 每台工具都能指定目标设备：adb 同时连着盒子和模拟器时不指定会报 more than one device
+    props["serial"] = {"type": "string",
+                       "description": "目标设备串号，如 192.168.1.100:5555；"
+                                      "电脑上同时有多个 adb 设备时必填"}
+    props["adb"] = {"type": "string", "description": "adb 可执行文件路径，默认自动查找"}
     required = [k for k in meta.get("params", {})
                 if k in ("ip", "partitions", "out", "cmd", "name")]
     return {
@@ -69,8 +80,10 @@ def call_tool(tool_name, arguments):
             {"ok": False, "error": "未知工具：%s" % tool_name}, ensure_ascii=False)}],
             "isError": True}
     try:
-        res = stb_api.api_call(real, arguments or {},
-                               adb_path=arguments.get("adb") if arguments else None)
+        args = dict(arguments or {})
+        serial = args.pop("serial", None) or None
+        adb_path = args.pop("adb", None) or None
+        res = stb_api.api_call(real, args, adb_path=adb_path, serial=serial)
         text = json.dumps(res, ensure_ascii=False, indent=2)
         return {"content": [{"type": "text", "text": text}], "isError": not res.get("ok", False)}
     except stb_api.ApiError as e:

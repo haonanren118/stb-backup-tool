@@ -2,7 +2,7 @@
 
 Windows 平台上的机顶盒分区备份工具，图形界面 + 命令行 + MCP 服务三合一。通过 ADB 或芯片厂商的 USB 下载模式，把机顶盒的分区镜像完整备份到电脑，并支持备份后 MD5 校验。
 
-当前版本 **v0.0.2**。
+当前版本 **v0.0.7**。
 
 ## 功能
 
@@ -15,6 +15,10 @@ Windows 平台上的机顶盒分区备份工具，图形界面 + 命令行 + MCP
 - 一键导出 `partition.xml`
 - USB 直连烧录模式（晶晨 / 瑞芯微 / 全志，海思受官方工具限制）
 - 内置 MCP 服务，可被支持 MCP 的智能体直接调用
+- 工具箱：分区大小核对、系统可写、ADB 端口固化、应用管理、进程管理、应用安装、文件传送、文件管理、换开机动画、改分辨率 / DPI、抓全量日志、截屏、清 Data 分区、虚拟遥控、遥控键值、ADB 服务
+- 虚拟遥控：屏幕上直接按方向 / OK / 返回 / 主页，不用找实体遥控器
+- 遥控键值：采集遥控器实际按下的扫描码，把某个键改映射成别的 Android 键（或删掉映射），改前自动备份、可一键还原
+- 安装包自带 adb，目标电脑无需安装 platform-tools
 
 ## 界面
 
@@ -67,7 +71,7 @@ python stb_api.py --help                        # 全部命令
 
 ## MCP 服务
 
-程序内置 MCP（stdio，JSON-RPC 2.0）服务，共 20 个工具，可被 Claude Code、Cursor、Cline、Cherry Studio 等客户端调用：
+程序内置 MCP（stdio，JSON-RPC 2.0）服务，共 48 个工具，可被 Claude Code、Cursor、Cline、Cherry Studio 等客户端调用：
 
 ```json
 {
@@ -91,6 +95,8 @@ pyinstaller --noconfirm "机顶盒备份工具.spec"
 
 产物在 `dist/机顶盒备份工具/`，整个目录一起分发，`_internal` 不可缺失。
 
+想带上包内 adb：把 platform-tools 的 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 放进 `bin/` 再打包。不放也能用，程序会退回使用系统 `PATH` 里的 adb。
+
 ## 目录结构
 
 ```
@@ -100,7 +106,8 @@ usb_direct.py   USB 直连通道（晶晨 / 瑞芯微 / 全志）
 stb_mcp.py      MCP 服务（stdio）
 winutil.py      Windows 子进程无窗口封装
 selftest.py     离线自检脚本
-docs/           安装与使用说明（docx）
+遥控键值_使用说明.md  遥控器扫描码采集与改映射的完整说明
+docs/           安装与使用说明（docx）、历次发行说明
 ```
 
 ## 已知限制
