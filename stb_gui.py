@@ -35,7 +35,7 @@ import stb_api
 import usb_direct
 
 APP_TITLE = "机顶盒备份工具"
-APP_VERSION = "0.0.7"
+APP_VERSION = "0.1.0"
 FEEDBACK_QQ = "708144970"
 
 # ---------------------------------------------------------------- 配色
@@ -2699,7 +2699,14 @@ class TermWindow(object):
         self._hist_draft = ""     # 翻历史前没发出去的那半行，翻回来要还原
         self._tab_seq = 0         # Tab 补全的异步往返序号，用来丢弃过期结果
         self._ls_cache = {}       # 目录名 -> 条目（带 / 的是目录），Tab 不重复问设备
+        # 串口侧计数：发出多少按键、设备回过没有。用来判断「打不进去」到底卡在哪一头
+        self._ser_sent = 0
+        self._ser_got = False
+        self._ser_warned = False
         self.out.bind("<KeyPress>", self.on_key)
+        # 焦点不在输出区时也要能打字：点过「打开 / 刷新 / 清屏」后焦点在按钮上，
+        # 原来的绑定只挂在 Text 上，按键就全丢了，用户看到的就是「无法输入」。
+        win.bind("<KeyPress>", self.on_win_key)
         self.out.bind("<<Paste>>", self.on_paste)
         self.out.bind("<<Cut>>", lambda e: "break")
         self.out.bind("<Button-3>", self._popup_menu)     # 右键：复制/粘贴/全选/清屏
@@ -2869,12 +2876,37 @@ class TermWindow(object):
             self._state("连接失败", RED)
             return
         self.alive = True
+        self._ser_sent = 0
+        self._ser_got = False
+        self._ser_warned = False
         self._state("已连接（%s）" % port, GREEN)
-        self._append("[串口 %s @ %s 已打开]\n点一下输出区后直接按键输入，"
-                     "Ctrl+C 发中断。\n" % (port, self.cb_baud.get()))
+        self._append("[串口 %s @ %s 已打开]\n"
+                     "直接在这个窗口里按键即可（不用先点输出区）；Ctrl+C 发中断。\n"
+                     "串口是裸通道，本机不回显——你看到的字是盒子回显的。\n"
+                     % (port, self.cb_baud.get()))
         threading.Thread(target=self._read_serial, daemon=True).start()
+        self.win.after(2000, self._ser_check_echo)
         try:
             self.out.focus_set()
+        except tk.TclError:
+            pass
+
+    def _ser_check_echo(self):
+        """发出去了却一直没回显 —— 早点说清是哪一头的问题，别让人对着黑屏猜"""
+        if self.mode != "serial" or self.ser is None or not self.alive:
+            return
+        if self._ser_got or self._ser_warned:
+            return
+        if self._ser_sent:
+            self._ser_warned = True
+            self._append("[已发出 %d 个按键，这个串口一直没有任何回显：\n"
+                         " 串口是裸通道，本机不回显，正常时该看到盒子自己回显的字。\n"
+                         " 检查三处：①线是否接到盒子调试口 TX/RX/GND ②波特率（海思常见 115200）\n"
+                         " ③盒子控制台是否被固件关掉 —— 可以先按一下回车，看盒子有没有换行]\n"
+                         % self._ser_sent)
+            return
+        try:
+            self.win.after(2000, self._ser_check_echo)
         except tk.TclError:
             pass
 
@@ -2908,6 +2940,7 @@ class TermWindow(object):
             except Exception:
                 break
             if data:
+                self._ser_got = True
                 self._push(data)
 
     def _push(self, data):
@@ -3070,6 +3103,39 @@ class TermWindow(object):
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _is_input_widget(w):
+        """是输入控件吗（串口下拉框、波特率、文本框）—— 这类控件里的按键不能抢"""
+        if w is None:
+            return False
+        try:
+            if isinstance(w, (tk.Entry, tk.Spinbox, ttk.Combobox, ttk.Entry)):
+                return True
+            return w.winfo_class() in ("Entry", "TEntry", "TCombobox", "Spinbox")
+        except tk.TclError:
+            return False
+
+    def on_win_key(self, e):
+        """窗口级兜底：焦点落在按钮 / 滚动条 / 画布上时，按键照样进终端
+
+        只处理「本来就不归 Text 管」的事件：事件来自 self.out 时直接放行，
+        否则同一个字符会被插两遍。焦点在串口下拉框 / 波特率框里时不抢，
+        那是用户在选串口或改波特率。
+        """
+        if e.widget is self.out:
+            return ""
+        try:
+            f = self.win.focus_get()
+        except (KeyError, tk.TclError):
+            f = None
+        if self._is_input_widget(f):
+            return ""
+        try:
+            self.out.focus_set()
+        except tk.TclError:
+            pass
+        return self.on_key(e)
+
     def on_key(self, e):
         """终端按键
 
@@ -3082,8 +3148,10 @@ class TermWindow(object):
             if data:
                 try:
                     self.ser.write(data)
-                except Exception:
-                    pass
+                    self._ser_sent += len(data)
+                except Exception as ex:
+                    # 以前这里被 pass 吞掉，用户只看到「打了没反应」
+                    self._append("[串口写入失败：%s]\n" % ex)
             return "break"
         if self.mode != "adb":
             return "break"
